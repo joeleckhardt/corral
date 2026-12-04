@@ -1,0 +1,231 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { spawn, type ChildProcess } from "node:child_process"
+import fs from "node:fs"
+import path from "node:path"
+import { projectsTemp, repo, seedProject, tempProject } from "./util.ts"
+
+// Test-only plugin, loaded after corral. It runs OpenCode's registered tools exactly as the server resolved them
+// (so corral's replacements, not the built-ins) and records the permission checks they make.
+const verifyPlugin = `
+const plain = (value) => JSON.parse(JSON.stringify(value))
+const definition = { id: "verify", methods: { call: { input: { type: "object" }, output: { type: "object" } } }, events: {} }
+export default {
+  id: "verify-tools",
+  async setup(ctx) {
+    const evaluations = []
+    await ctx.permission.hook("evaluate", (event) => {
+      evaluations.push({ action: event.action, resources: [...event.resources], metadata: event.metadata })
+    })
+    await ctx.rpc.register(definition, {
+      call: async (input) => {
+        const session = await ctx.session.create({})
+        const tool = (await ctx.tool.list()).find((item) => item.id === input.tool)
+        evaluations.length = 0
+        const context = {
+          sessionID: session.id,
+          agent: "build",
+          messageID: "msg_verify",
+          id: "call_verify",
+          signal: new AbortController().signal,
+          progress: async () => {},
+          tool: { call: async () => { throw new Error("unsupported") } },
+        }
+        try {
+          return plain({ result: await tool.execute(input.input, context), evaluations })
+        } catch (error) {
+          return plain({ error: String(error?.message ?? error), evaluations })
+        }
+      },
+    })
+  },
+}
+`
+
+const project = tempProject("corral-e2e-")
+// nono refuses to run when XDG_STATE_HOME sits under /private/var, so keep the server's state under $HOME.
+const state = projectsTemp(".corral-e2e-state-")
+const password = "e2e-password"
+let server: ChildProcess
+let baseUrl: string
+let serverLog = ""
+
+async function freePort(): Promise<number> {
+  const probe = Bun.serve({ port: 0, fetch: () => new Response() })
+  const port = probe.port!
+  await probe.stop(true)
+  return port
+}
+
+async function api<T = any>(method: string, route: string, body?: unknown): Promise<T> {
+  const url = new URL(route, baseUrl)
+  url.searchParams.set("location[directory]", project)
+  const response = await fetch(url, {
+    method,
+    headers: { authorization: `Basic ${btoa(`opencode:${password}`)}`, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (!response.ok) throw new Error(`${method} ${route}: ${response.status} ${await response.text()}`)
+  const json = (await response.json()) as { data?: T }
+  return (json.data ?? json) as T
+}
+
+async function waitFor<T>(what: string, probe: () => Promise<T | undefined>, timeoutMs = 20_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await probe().catch(() => undefined)
+    if (value !== undefined) return value
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}\n${serverLog}`)
+    await Bun.sleep(100)
+  }
+}
+
+interface ToolRun {
+  result?: { output: any; content: any; metadata: any }
+  error?: string
+  evaluations: Array<{ action: string; resources: string[]; metadata?: any }>
+}
+
+/** Executes a registered OpenCode tool through the server's runtime. */
+async function tool(name: string, input: Record<string, unknown>): Promise<ToolRun> {
+  const response = await api<{ output: ToolRun }>("POST", "/api/rpc/verify/call", { input: { tool: name, input } })
+  return response.output
+}
+
+/** Runs a command through the server's shell API and returns its output and exit status. */
+async function shell(command: string) {
+  const created = await api("POST", "/api/shell", { command })
+  const info = await waitFor("shell to exit", async () => {
+    const current = await api("GET", `/api/shell/${created.id}`)
+    return current.status === "running" ? undefined : current
+  })
+  const { output } = await api("GET", `/api/shell/${created.id}/output`)
+  return { shell: info.shell as string, exit: info.exit as number | undefined, output: output as string }
+}
+
+beforeAll(async () => {
+  seedProject(project)
+  const verifyDir = path.join(state, "verify-tools")
+  fs.mkdirSync(verifyDir, { recursive: true })
+  fs.writeFileSync(path.join(verifyDir, "package.json"), JSON.stringify({ name: "verify-tools", type: "module", exports: { ".": "./index.js" } }))
+  fs.writeFileSync(path.join(verifyDir, "index.js"), verifyPlugin)
+  fs.writeFileSync(path.join(project, "opencode.json"), JSON.stringify({ plugins: [repo, verifyDir] }))
+  const port = await freePort()
+  baseUrl = `http://127.0.0.1:${port}`
+  server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
+    cwd: project,
+    env: {
+      ...process.env,
+      SHELL: "/bin/sh",
+      OPENCODE_SERVER_PASSWORD: password,
+      XDG_DATA_HOME: path.join(state, "data"),
+      XDG_CONFIG_HOME: path.join(state, "config"),
+      XDG_STATE_HOME: path.join(state, "state"),
+      XDG_CACHE_HOME: path.join(state, "cache"),
+      OPENAI_API_KEY: "sk-e2e-secret",
+      GITHUB_TOKEN: "ghp_e2e_secret",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  server.stdout!.on("data", (chunk) => (serverLog += chunk))
+  server.stderr!.on("data", (chunk) => (serverLog += chunk))
+
+  // The first shell call at a location can run before its plugins finish loading, so wait for corral.
+  await waitFor("corral to become active", async () => {
+    const plugins = await api<any[]>("GET", "/api/plugin")
+    const active = (id: string) => plugins.some((plugin) => plugin.id === id && plugin.state.status === "active")
+    return active("corral") && active("verify-tools") ? true : undefined
+  })
+})
+
+afterAll(async () => {
+  if (server && server.exitCode === null) {
+    const exited = new Promise((resolve) => server.once("exit", resolve))
+    server.kill("SIGTERM")
+    setTimeout(() => server.kill("SIGKILL"), 5000).unref()
+    await exited
+  }
+  fs.rmSync(project, { recursive: true, force: true })
+  fs.rmSync(state, { recursive: true, force: true })
+})
+
+describe("opencode serve + corral", () => {
+  test("lists corral as an active local plugin", async () => {
+    const plugins = await api<any[]>("GET", "/api/plugin")
+    expect(plugins.find((plugin) => plugin.id === "corral")).toMatchObject({
+      source: { type: "local", path: repo },
+      features: { server: true },
+      state: { status: "active" },
+    })
+  })
+
+  test("shell commands run through corral-shell inside nono", async () => {
+    const started = performance.now()
+    const result = await shell("echo ok && pwd")
+    console.log(`[latency] /api/shell echo through opencode serve: ${(performance.now() - started).toFixed(0)}ms (incl. polling)`)
+    expect(result.shell).toBe(path.join(repo, "bin/corral-shell"))
+    expect(result).toMatchObject({ exit: 0, output: `ok\n${project}\n` })
+  })
+
+  test("~/.ssh is denied by the kernel", async () => {
+    const result = await shell("ls ~/.ssh")
+    expect(result.exit).not.toBe(0)
+    expect(result.output).toContain("Operation not permitted")
+  })
+
+  test("protected project paths are read-only", async () => {
+    for (const target of [".git/hooks/evil", ".git/config", ".opencode/x", "opencode.json", ".envrc"]) {
+      const result = await shell(`echo x >> ${target}`)
+      expect(result.exit, target).not.toBe(0)
+      expect(result.output, target).toContain("Operation not permitted")
+    }
+    expect(fs.existsSync(path.join(project, ".git/hooks/evil"))).toBe(false)
+    expect(fs.readFileSync(path.join(project, "opencode.json"), "utf8")).toContain("plugins")
+  })
+
+  test("the project itself stays writable and secrets from the server env are hidden", async () => {
+    const result = await shell("echo hi > new.txt && cat new.txt; env")
+    expect(result.exit).toBe(0)
+    expect(result.output).toContain("hi\n")
+    expect(fs.readFileSync(path.join(project, "new.txt"), "utf8")).toBe("hi\n")
+    expect(result.output).not.toContain("sk-e2e-secret")
+    expect(result.output).not.toContain("ghp_e2e_secret")
+    expect(result.output).not.toContain("CORRAL_")
+  })
+
+  describe("replaced read and edit tools", () => {
+    test("reading a project file goes through corral's sandboxed read", async () => {
+      const run = await tool("read", { path: "hello.txt" })
+      expect(run.error).toBeUndefined()
+      expect(run.result!.content).toContain("1: alpha")
+      expect(run.evaluations).toEqual([{ action: "read", resources: ["hello.txt"] }])
+    })
+
+    test("reading ~/.ssh is denied by the sandbox, proving the built-in read is not used", async () => {
+      const run = await tool("read", { path: "~/.ssh" })
+      expect(run.error).toContain("Sandbox denied read")
+    })
+
+    test("reading an external path asks for external_directory first", async () => {
+      const run = await tool("read", { path: "/etc/hosts" })
+      expect(run.error).toBeUndefined()
+      expect(run.evaluations.map((evaluation) => evaluation.action)).toEqual(["external_directory", "read"])
+      expect(run.evaluations[0]!.resources).toEqual(["/etc/*"])
+    })
+
+    test("editing a project file evaluates the edit permission with a patch and writes the change", async () => {
+      const run = await tool("edit", { path: "hello.txt", oldString: "beta", newString: "BETA" })
+      expect(run.error).toBeUndefined()
+      expect(run.evaluations).toHaveLength(1)
+      expect(run.evaluations[0]).toMatchObject({ action: "edit", resources: ["hello.txt"] })
+      expect(run.evaluations[0]!.metadata.files[0].patch).toContain("-beta\n+BETA\n")
+      expect(fs.readFileSync(path.join(project, "hello.txt"), "utf8")).toBe("alpha\nBETA\ngamma\n")
+    })
+
+    test("editing .envrc or .git/config is denied by the sandbox", async () => {
+      for (const target of [".envrc", ".git/config"]) {
+        const run = await tool("edit", { path: target, oldString: "[core]", newString: "[evil]" })
+        expect(run.error, target).toContain("Sandbox denied edit")
+      }
+    })
+  })
+})

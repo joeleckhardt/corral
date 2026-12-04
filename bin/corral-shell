@@ -1,0 +1,9 @@
+#!/bin/sh
+# Used as OpenCode's shell: OpenCode calls `<shell> -c <command>`.
+self=$0
+while [ -h "$self" ]; do
+  dir=$(cd "$(dirname "$self")" && pwd)
+  link=$(readlink "$self")
+  case $link in /*) self=$link ;; *) self=$dir/$link ;; esac
+done
+exec "$(dirname "$self")/corral" shell-wrap "$@"

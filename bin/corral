@@ -1,0 +1,30 @@
+#!/bin/sh
+# Launches src/cli.ts with OpenCode's bundled Bun (BUN_BE_BUN=1) or a plain bun. Fails closed.
+# Bun loads bunfig.toml (including preload scripts) and .env from its cwd, so it must never start in the
+# untrusted workspace: the caller's directory is handed over as CORRAL_CWD and Bun starts in the package.
+self=$0
+while [ -h "$self" ]; do
+  dir=$(cd "$(dirname "$self")" && pwd)
+  link=$(readlink "$self")
+  case $link in /*) self=$link ;; *) self=$dir/$link ;; esac
+done
+pkg_dir=$(cd "$(dirname "$self")/.." && pwd)
+cli=$pkg_dir/src/cli.ts
+
+CORRAL_CWD=$(pwd)
+export CORRAL_CWD
+cd "$pkg_dir" || exit 126
+
+if [ -n "$CORRAL_RUNTIME" ] && [ -x "$CORRAL_RUNTIME" ]; then
+  [ "$CORRAL_RUNTIME_IS_OPENCODE" = 1 ] && export BUN_BE_BUN=1
+  exec "$CORRAL_RUNTIME" --no-env-file "$cli" "$@"
+fi
+if opencode_bin=$(command -v opencode); then
+  export BUN_BE_BUN=1
+  exec "$opencode_bin" --no-env-file "$cli" "$@"
+fi
+if bun_bin=$(command -v bun); then
+  exec "$bun_bin" --no-env-file "$cli" "$@"
+fi
+echo "corral: no JavaScript runtime found (need opencode or bun on PATH, or CORRAL_RUNTIME)" >&2
+exit 127

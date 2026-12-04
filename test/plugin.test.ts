@@ -1,0 +1,182 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import fs from "node:fs"
+import path from "node:path"
+import plugin from "../src/index.ts"
+import { repo, seedProject, tempProject } from "./util.ts"
+
+const root = tempProject("corral-plugin-")
+const file = (name: string) => path.join(root, name)
+
+type Tool = { execute: (input: any, context: any) => Promise<any> }
+const tools: Record<string, Tool> = { read: { execute: async () => "builtin" }, edit: { execute: async () => "builtin" } }
+const asserts: any[] = []
+let shellHook: (event: any) => void
+let rejectPermission: Error | undefined
+let cleanup: (() => Promise<void> | void) | void
+
+const ctx: any = {
+  location: { directory: root },
+  options: {},
+  shell: { hook: async (_name: string, callback: any) => ((shellHook = callback), { dispose: async () => {} }) },
+  tool: {
+    transform: async (callback: any) => (callback({ update: (id: string, fn: any) => tools[id] && fn(tools[id]) }), { dispose: async () => {} }),
+    list: async () => [{ id: "read" }, { id: "edit" }],
+  },
+  permission: {
+    assert: async (input: any) => {
+      asserts.push({ ...input, contentAtAssert: fs.readFileSync(file("hello.txt"), "utf8") })
+      if (rejectPermission) throw rejectPermission
+    },
+  },
+}
+const context = { sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_1", signal: new AbortController().signal }
+
+beforeAll(async () => {
+  seedProject(root)
+  cleanup = await plugin.setup(ctx)
+})
+
+afterAll(async () => {
+  await cleanup?.()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+describe("shell hook", () => {
+  test("points the shell at the wrapper and hands over the root and real shell", () => {
+    const event = { shell: "/bin/zsh", env: { PATH: "/bin", OPENAI_API_KEY: "k", MY_SECRET: "s", KEEP: "1" } as Record<string, string | undefined> }
+    shellHook(event)
+    expect(event.shell).toBe(path.join(repo, "bin/corral-shell"))
+    expect(event.env).toEqual({ PATH: "/bin", KEEP: "1", CORRAL_ROOT: root, CORRAL_REAL_SHELL: "/bin/zsh" })
+  })
+})
+
+describe("read", () => {
+  test("asks permission with the project-relative path and formats text like the built-in tool", async () => {
+    asserts.length = 0
+    const result = await tools.read!.execute({ path: "hello.txt", offset: 2, limit: 1 }, context)
+    expect(asserts[0]).toMatchObject({ action: "read", resources: ["hello.txt"], save: ["hello.txt"], sessionID: "ses_1", agent: "build" })
+    expect(result).toEqual({
+      output: { type: "text", offset: 2, next: 3, content: "beta" },
+      content: `Read file ${file("hello.txt")}, lines 2-2\n2: beta\n(showing lines 2-2 of 3; use offset=3 to read more)`,
+      metadata: { truncated: true },
+    })
+  })
+
+  test("directories", async () => {
+    fs.mkdirSync(file("d"), { recursive: true })
+    fs.writeFileSync(file("d/x.txt"), "")
+    const result = await tools.read!.execute({ path: "d" }, context)
+    expect(result).toEqual({
+      output: { type: "directory", entries: ["x.txt"] },
+      content: `Read directory ${file("d")}, entries 1-1\nx.txt`,
+      metadata: { truncated: false },
+    })
+  })
+
+  test("media", async () => {
+    fs.writeFileSync(file("p.png"), Buffer.from([1, 2, 3]))
+    const result = await tools.read!.execute({ path: "p.png" }, context)
+    const uri = "data:image/png;base64,AQID"
+    expect(result.output).toEqual({ type: "media", mime: "image/png", name: "p.png", uri })
+    expect(result.content).toEqual([{ type: "file", uri, mime: "image/png", name: "p.png" }])
+  })
+
+  test("sandbox denials surface as readable tool errors", async () => {
+    await expect(tools.read!.execute({ path: "/etc/../Users" }, context)).rejects.toMatchObject({ _tag: "Tool.Error" })
+    await expect(tools.read!.execute({ path: path.join(process.env.HOME!, ".ssh") }, context)).rejects.toThrow(/Sandbox denied read/)
+  })
+
+  test("a rejected permission stops the read", async () => {
+    rejectPermission = new Error("denied by rule")
+    try {
+      await expect(tools.read!.execute({ path: "hello.txt" }, context)).rejects.toThrow("denied by rule")
+    } finally {
+      rejectPermission = undefined
+    }
+  })
+})
+
+describe("external directories", () => {
+  test("read and edit ask for external_directory first when the target is outside the project", async () => {
+    asserts.length = 0
+    await tools.read!.execute({ path: "/etc/hosts" }, context)
+    expect(asserts.map((a) => a.action)).toEqual(["external_directory", "read"])
+    expect(asserts[0]).toMatchObject({ resources: ["/etc/*"], save: ["/etc/*"], sessionID: "ses_1", agent: "build" })
+
+    asserts.length = 0
+    await expect(tools.edit!.execute({ path: "/etc/hosts", oldString: "a", newString: "b" }, context)).rejects.toThrow(/Sandbox denied/)
+    expect(asserts.map((a) => a.action)).toEqual(["external_directory"])
+
+    asserts.length = 0
+    await expect(tools.read!.execute({ path: "~/.ssh" }, context)).rejects.toThrow(/Sandbox denied read/)
+    expect(asserts[0]).toMatchObject({ action: "external_directory", resources: [path.join(process.env.HOME!, "*")] })
+  })
+
+  test("a denied external_directory permission stops the call before the helper runs", async () => {
+    rejectPermission = new Error("external denied")
+    try {
+      asserts.length = 0
+      await expect(tools.edit!.execute({ path: "/etc/hosts", oldString: "a", newString: "b" }, context)).rejects.toThrow("external denied")
+      expect(asserts).toHaveLength(1)
+    } finally {
+      rejectPermission = undefined
+    }
+  })
+
+  test("paths inside the project (including the root itself) never ask", async () => {
+    asserts.length = 0
+    await tools.read!.execute({ path: "hello.txt" }, context)
+    await tools.read!.execute({ path: "." }, context)
+    expect(asserts.map((a) => a.action)).toEqual(["read", "read"])
+  })
+})
+
+describe("edit", () => {
+  test("plans in the sandbox, asks permission with the diff before writing, then writes", async () => {
+    asserts.length = 0
+    const result = await tools.edit!.execute({ path: "hello.txt", oldString: "beta", newString: "BETA" }, context)
+    expect(asserts).toHaveLength(1)
+    expect(asserts[0].contentAtAssert).toBe("alpha\nbeta\ngamma\n")
+    expect(asserts[0]).toMatchObject({ action: "edit", resources: ["hello.txt"], save: ["hello.txt"] })
+    const [diff] = asserts[0].metadata.files
+    expect(diff).toMatchObject({ file: "hello.txt", status: "modified", additions: 1, deletions: 1 })
+    expect(diff.patch).toContain("-beta\n+BETA\n")
+    expect(fs.readFileSync(file("hello.txt"), "utf8")).toBe("alpha\nBETA\ngamma\n")
+    expect(result.output).toBe("Edited hello.txt (1 replacement)")
+    expect(result.metadata.files[0]).toEqual({ ...diff })
+  })
+
+  test("a rejected permission leaves the file untouched", async () => {
+    rejectPermission = new Error("user said no")
+    try {
+      await expect(tools.edit!.execute({ path: "hello.txt", oldString: "alpha", newString: "ALPHA" }, context)).rejects.toThrow("user said no")
+    } finally {
+      rejectPermission = undefined
+    }
+    expect(fs.readFileSync(file("hello.txt"), "utf8")).toBe("alpha\nBETA\ngamma\n")
+  })
+
+  test("match problems and sandbox denials are tool errors, not permission prompts", async () => {
+    asserts.length = 0
+    await expect(tools.edit!.execute({ path: "hello.txt", oldString: "zzz", newString: "y" }, context)).rejects.toThrow(/not found/)
+    expect(asserts).toHaveLength(0)
+    await expect(tools.edit!.execute({ path: ".envrc", oldString: "", newString: "x" }, context)).rejects.toThrow(/Sandbox denied edit/)
+    expect(fs.readFileSync(file(".envrc"), "utf8")).toBe("")
+  })
+})
+
+describe("fail closed", () => {
+  test("hooks stay installed for an invalid root and every call errors", async () => {
+    const bad: any = { ...ctx, location: { directory: "/" } }
+    let hook: (event: any) => void = () => {}
+    const badTools: Record<string, Tool> = { read: { execute: async () => "builtin" } }
+    bad.shell = { hook: async (_n: string, cb: any) => ((hook = cb), { dispose: async () => {} }) }
+    bad.tool = { ...ctx.tool, transform: async (cb: any) => (cb({ update: (id: string, fn: any) => badTools[id] && fn(badTools[id]) }), { dispose: async () => {} }) }
+    const dispose = await plugin.setup(bad)
+    const event = { shell: "/bin/zsh", env: {} as Record<string, string | undefined> }
+    hook(event)
+    expect(event.shell).toBe(path.join(repo, "bin/corral-shell"))
+    await expect(badTools.read!.execute({ path: "x" }, context)).rejects.toThrow(/refusing to sandbox/)
+    await dispose?.()
+  })
+})
