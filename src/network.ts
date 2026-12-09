@@ -3,6 +3,7 @@ import fs from "node:fs"
 import http from "node:http"
 import { isIP } from "node:net"
 import path from "node:path"
+import { isConcreteHost } from "./host.ts"
 import { CorralError } from "./sandbox.ts"
 import { configDir, POLICY_NAME, stateDir } from "./xdg.ts"
 
@@ -26,6 +27,8 @@ export type Overrides = Partial<Policy>
 export const configFile = () => path.join(configDir(), POLICY_NAME)
 export const overridesFile = () => path.join(stateDir(), POLICY_NAME)
 export const logFile = () => path.join(stateDir(), "network-log.jsonl")
+
+export { isConcreteHost }
 
 const LABEL = /^[a-z0-9_-]+$/i
 
@@ -69,6 +72,12 @@ export function isLoopbackHost(host: string): boolean {
   if (name === "localhost" || name.endsWith(".localhost")) return true
   if (isIP(name) === 4) return name.startsWith("127.") || name === "0.0.0.0"
   return name === "::1" || name === "::" || /^::ffff:(7f[0-9a-f]{2}:|0:0$)/.test(name)
+}
+
+/** Why the current policy refuses `host` regardless of the allow list and `unknown`, if it does. */
+export function refusedBy(policy: Policy, host: string): "deny_list" | "localhost" | undefined {
+  if (policy.deny.some((pattern) => matchHost(pattern, host))) return "deny_list"
+  if (!policy.localhost && isLoopbackHost(host)) return "localhost"
 }
 
 /** Throws a CorralError naming `file` for anything that is not a valid policy file. */
@@ -134,9 +143,12 @@ function readPolicyFile(file: string): Overrides {
 
 const union = (...lists: (string[] | undefined)[]) => [...new Set(lists.flatMap((list) => list ?? []))]
 
+export const readConfig = () => readPolicyFile(configFile())
+export const readOverrides = () => readPolicyFile(overridesFile())
+
 export function loadPolicy(): Policy {
-  const config = readPolicyFile(configFile())
-  const overrides = readPolicyFile(overridesFile())
+  const config = readConfig()
+  const overrides = readOverrides()
   return {
     preset: overrides.preset ?? config.preset ?? "developer",
     allow: union(config.allow, overrides.allow),
@@ -171,6 +183,8 @@ export interface AskRequest {
   root: string
   host: string
   port: number
+  /** Aborts when nono stopped waiting for the answer. */
+  signal?: AbortSignal
 }
 
 export interface ApprovalServer {
@@ -212,15 +226,15 @@ export async function startApprovalServer(input: { root: string; ask?: (request:
   if (Buffer.byteLength(socket) > MAX_SOCKET_PATH) throw new CorralError(`approval socket path is too long: ${socket}`)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
 
-  const decide = async (request: any): Promise<string> => {
+  const decide = async (request: any, signal: AbortSignal): Promise<string> => {
     const { host, port } = request?.request ?? {}
     if (typeof host !== "string" || host === "" || typeof port !== "number") return "deny"
     let mode = "deny"
     let decision = "deny"
     try {
       const policy = loadPolicy()
-      if (policy.deny.some((pattern) => matchHost(pattern, host))) mode = "deny_list"
-      else if (!policy.localhost && isLoopbackHost(host)) mode = "localhost"
+      const refused = isConcreteHost(host) ? refusedBy(policy, host) : "invalid"
+      if (refused) mode = refused
       else if (policy.allow.some((pattern) => matchHost(pattern, host))) {
         mode = "allow_list"
         decision = "allow_session"
@@ -228,7 +242,7 @@ export async function startApprovalServer(input: { root: string; ask?: (request:
         mode = policy.unknown
         if (mode === "allow") decision = "allow_session"
         else if (mode === "ask") {
-          const answer = await input.ask?.({ root: input.root, host, port })
+          const answer = await input.ask?.({ root: input.root, host, port, signal })
           decision = answer === "allow_once" ? "allow" : (answer ?? "deny")
         }
       }
@@ -244,7 +258,11 @@ export async function startApprovalServer(input: { root: string; ask?: (request:
     try {
       request = JSON.parse(await readBody(req))
     } catch {}
-    const decision = await decide(request)
+    const gone = new AbortController()
+    res.on("close", () => {
+      if (!res.writableFinished) gone.abort()
+    })
+    const decision = await decide(request, gone.signal)
     res.writeHead(200, { "content-type": "application/json" })
     res.end(JSON.stringify({ decision }))
   })
@@ -286,13 +304,13 @@ function updateOverrides(edit: (overrides: Overrides) => void): void {
   }
 }
 
-/** Adds `items` to one list in the overrides and removes them from the other. */
-export function addEntries(list: "allow" | "deny", items: string[]): void {
+/** Adds `items` to one list in the overrides and removes them from the other, unless `keepOther`. */
+export function addEntries(list: "allow" | "deny", items: string[], keepOther = false): void {
   const other = list === "allow" ? "deny" : "allow"
   updateOverrides((overrides) => {
     entries(overridesFile(), list, items)
     overrides[list] = union(overrides[list], items)
-    if (overrides[other]) overrides[other] = overrides[other].filter((item) => !items.includes(item))
+    if (!keepOther && overrides[other]) overrides[other] = overrides[other].filter((item) => !items.includes(item))
   })
 }
 

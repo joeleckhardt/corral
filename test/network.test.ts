@@ -3,7 +3,7 @@ import fs from "node:fs"
 import http from "node:http"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
-import { addEntries, configFile, forgetEntries, isLoopbackHost, loadPolicy, matchHost, nonoNetwork, overridesFile, readLog, setOverride, startApprovalServer, type Policy } from "../src/network.ts"
+import { addEntries, configFile, forgetEntries, isConcreteHost, isLoopbackHost, loadPolicy, matchHost, nonoNetwork, overridesFile, readLog, setOverride, startApprovalServer, type Policy } from "../src/network.ts"
 import { CorralError } from "../src/sandbox.ts"
 
 // Short on purpose: the default temp dir would push socket paths over the 103 byte limit.
@@ -30,6 +30,13 @@ const writeJson = (file: string, value: unknown) => {
 }
 
 const policy = (extra: Partial<Policy> = {}): Policy => ({ preset: "developer", allow: [], deny: [], unknown: "allow", localhost: true, ...extra })
+
+describe("isConcreteHost", () => {
+  test("accepts hostnames and IPs, refuses patterns and junk", () => {
+    for (const host of ["example.com", "localhost", "a_b-c.example.com", "10.0.0.1", "::1", "[::1]", "2001:db8::1"]) expect(isConcreteHost(host), host).toBe(true)
+    for (const host of ["*", "*.example.com", "a.*.com", "a b", "a/b", "a:80", "", "a..b", ".a", "x".repeat(64) + ".com"]) expect(isConcreteHost(host), host).toBe(false)
+  })
+})
 
 describe("loadPolicy", () => {
   test("defaults when neither file exists", () => {
@@ -257,7 +264,7 @@ describe("approval server", () => {
       const decisions = []
       for (const host of ["a.invalid", "b.invalid", "c.invalid"]) decisions.push((await post(server.socket, request(host))).body.decision)
       expect(decisions).toEqual(["allow", "allow_session", "deny"])
-      expect(asked[0]).toEqual({ root: "/proj", host: "a.invalid", port: 443 })
+      expect(asked[0]).toMatchObject({ root: "/proj", host: "a.invalid", port: 443 })
     } finally {
       await server.close()
     }

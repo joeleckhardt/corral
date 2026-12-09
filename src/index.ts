@@ -3,7 +3,9 @@ import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { parsePatch, PatchError } from "./patch.ts"
+import { createAsks, createHandlers } from "./desktop.ts"
 import { startApprovalServer, type ApprovalServer } from "./network.ts"
+import rpcDefinition from "./rpc.ts"
 import { HelperClient, HelperError } from "./helper-client.ts"
 import type { EditResult, PlanResult, ReadResult } from "./types.ts"
 import { CorralError, displayPath, isSecretEnvName, packageRoot, type SandboxOptions } from "./sandbox.ts"
@@ -26,18 +28,29 @@ export default Plugin.define({
       nonoBin: typeof ctx.options.nonoBin === "string" ? ctx.options.nonoBin : undefined,
     }
     const helper = new HelperClient(root, options)
+    let registration: Awaited<ReturnType<typeof ctx.rpc.register<typeof rpcDefinition>>> | undefined
+    const asks = createAsks(async (name, data) => void (await registration?.events.emit(name, data)))
     // Without the server, unknown hosts follow the policy but cannot be logged or asked about.
     let approval: ApprovalServer | undefined
     try {
-      approval = await startApprovalServer({ root })
+      approval = await startApprovalServer({ root, ask: asks.ask })
     } catch (error) {
       console.error(`corral: network approval server not started: ${(error as Error).message}`)
     }
+    const stop = async () => {
+      try {
+        await registration?.dispose()
+      } finally {
+        await approval?.close()
+      }
+    }
     // A failed registration must not leave the approval socket behind.
     const fail = async (error: unknown): Promise<never> => {
-      await approval?.close()
+      asks.close()
+      await stop()
       throw error
     }
+    registration = await ctx.rpc.register(rpcDefinition, createHandlers(asks)).catch(fail)
     // The wrapper takes policy paths and the socket from here, never from the session-influenced environment.
     const dirs = { CORRAL_CONFIG_DIR: configDir(), CORRAL_STATE_DIR: stateDir() }
 
@@ -239,10 +252,14 @@ export default Plugin.define({
     }
 
     return async () => {
-      await shellHook.dispose()
-      await transform.dispose()
-      await helper.dispose()
-      await approval?.close()
+      asks.close()
+      try {
+        await shellHook.dispose()
+        await transform.dispose()
+        await helper.dispose()
+      } finally {
+        await stop()
+      }
     }
   },
 })

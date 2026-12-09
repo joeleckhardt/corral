@@ -66,6 +66,22 @@ bin/corral net preset minimal
 bin/corral net log 20
 ```
 
+## Desktop
+
+OpenCode Desktop (2.5.0 or newer) gets a settings page and an approval dialog from the plugin's `./gui-experimental` bundle. Build it once, and again after pulling:
+
+```fish
+bun install && bun run build
+```
+
+Without `dist/gui-experimental.cjs` the server part still loads and the UI is simply absent. Restart the app after building.
+
+- **Settings › Corral:** preset, what to do with unknown hosts, localhost, the allowed and denied hosts (entries from `~/.config/corral/network.json` are marked "from config" and read-only, the rest can be removed) and the last 50 decisions, each with Allow and Deny buttons. Changes go to the overrides file, the same one `corral net` writes.
+- **Approval dialog:** with `unknown: "ask"`, a sandboxed command that reaches an unknown host opens a dialog in every window, plus a system notification when the app is in the background. Deny, Allow once, Allow for this command, Always allow and Always deny are the choices. The "always" choices write to the overrides file. No answer within 60 seconds, or dismissing the dialog, denies. A host that is not a single hostname or IP (such as `*`) is denied without asking, and an approval that arrives after a newer deny rule or after localhost was turned off is refused.
+- The plugin's RPC needs the server password, which the sandboxed agent does not have, so it cannot answer its own prompts or change the policy.
+
+The GUI plugin API is experimental and may change between OpenCode releases.
+
 ## Known limitations
 
 - Only `shell`, `read`, `edit`, `write` and `patch` are covered. `glob`, `grep`, `webfetch`, MCP servers, LSP and formatters still run unsandboxed in the server.
@@ -74,13 +90,14 @@ bin/corral net log 20
 - The Desktop terminal pane (PTYs) does not go through `shell.create.before` and is not sandboxed.
 - OpenCode can run the first shell command at a location before its plugins finish loading (a cold-start race in OpenCode v2's plugin lifecycle). That command then runs with the normal, unsandboxed shell, so the fail-closed behaviour only applies once the plugin is active. See the e2e test.
 - Setting `corral-shell` as the shell changes OpenCode's shell detection after the hook (for example shell-specific syntax handling). This is untested in Desktop and needs investigation.
-- Network policy only covers the shell. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect at all, macOS DNS lookups still go out, and `unknown: "ask"` denies until the desktop prompt exists. `webfetch` and MCP servers are not covered, and there is no credential proxy.
+- Network policy only covers the shell. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect at all, macOS DNS lookups still go out, and `unknown: "ask"` denies unless the Desktop dialog is answered in time (the terminal UI and `opencode serve` without a Desktop window never answer). `webfetch` and MCP servers are not covered, and there is no credential proxy.
 - Signed commits through 1Password's `op-ssh-sign` fail inside the sandbox.
 - macOS only.
 
 ## Development
 
 ```sh
+bun run build   # the Desktop bundle, dist/gui-experimental.cjs
 bun run typecheck
 bun test        # needs nono and opencode; the e2e test starts a real `opencode serve`
 ```

@@ -1,0 +1,249 @@
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import fs from "node:fs"
+import http from "node:http"
+import path from "node:path"
+import { createAsks, createHandlers } from "../src/desktop.ts"
+import { addEntries, overridesFile, readLog, setOverride, startApprovalServer, type ApprovalServer } from "../src/network.ts"
+import { CorralError } from "../src/sandbox.ts"
+import type { AskEvent } from "../src/rpc.ts"
+
+const scratch = fs.realpathSync(fs.mkdtempSync("/tmp/cr-"))
+const saved = { config: process.env.XDG_CONFIG_HOME, state: process.env.XDG_STATE_HOME }
+let n = 0
+
+beforeEach(() => {
+  process.env.XDG_CONFIG_HOME = path.join(scratch, `config${n}`)
+  process.env.XDG_STATE_HOME = path.join(scratch, `state${n++}`)
+  setOverride("unknown", "ask")
+})
+
+afterAll(() => {
+  for (const [name, value] of [["XDG_CONFIG_HOME", saved.config], ["XDG_STATE_HOME", saved.state]] as const) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+  fs.rmSync(scratch, { recursive: true, force: true })
+})
+
+const post = (socket: string, host: string) =>
+  new Promise<string>((resolve, reject) => {
+    const req = http.request({ socketPath: socket, method: "POST", path: "/" }, (res) => {
+      let text = ""
+      res.on("data", (chunk) => (text += chunk))
+      res.on("end", () => resolve(JSON.parse(text).decision))
+    })
+    req.on("error", reject)
+    req.end(JSON.stringify({ request: { host, port: 443 } }))
+  })
+
+async function setup(timeoutMs?: number) {
+  const events: { name: string; data: any }[] = []
+  const asks = createAsks(async (name, data) => void events.push({ name, data }), timeoutMs)
+  const server = await startApprovalServer({ root: "/proj", ask: asks.ask })
+  const asked = (index = 0) => events.filter((event) => event.name === "ask")[index]?.data as AskEvent | undefined
+  const waitAsk = async (index = 0) => {
+    while (!asked(index)) await Bun.sleep(5)
+    return asked(index)!
+  }
+  return { events, asks, server, waitAsk }
+}
+
+const closeAll = async (...servers: ApprovalServer[]) => {
+  for (const server of servers) await server.close()
+}
+
+const context = { error: (type: string, message: string, data: unknown) => ({ type, message, data }) } as any
+
+describe("ask and answer", () => {
+  test("each decision resolves the pending request, always_* write the overrides", async () => {
+    const { events, asks, server, waitAsk } = await setup()
+    try {
+      const cases = [
+        ["allow_once", "allow"],
+        ["allow_session", "allow_session"],
+        ["always_allow", "allow_session"],
+        ["deny", "deny"],
+        ["always_deny", "deny"],
+      ] as const
+      for (const [i, [decision, expected]] of cases.entries()) {
+        const host = `h${i}.invalid`
+        const result = post(server.socket, host)
+        const ask = await waitAsk(i)
+        expect(ask).toMatchObject({ root: "/proj", host, port: 443 })
+        expect(ask.expires).toBeGreaterThan(Date.now())
+        expect(asks.answer(ask.id, decision)).toBe(true)
+        expect(await result).toBe(expected)
+        expect(events.at(-1)).toMatchObject({ name: "settled", data: { id: ask.id } })
+        expect(asks.answer(ask.id, decision)).toBe(false)
+      }
+      expect(JSON.parse(fs.readFileSync(overridesFile(), "utf8"))).toMatchObject({ allow: ["h2.invalid"], deny: ["h4.invalid"] })
+    } finally {
+      await closeAll(server)
+    }
+  })
+
+  test("an unanswered ask times out as a deny", async () => {
+    const { events, server } = await setup(30)
+    try {
+      expect(await post(server.socket, "slow.invalid")).toBe("deny")
+      expect(events.map((event) => event.name)).toEqual(["ask", "settled"])
+      expect(events[1]!.data.decision).toBe("deny")
+    } finally {
+      await closeAll(server)
+    }
+  })
+
+  test("an answer after the expiry is refused and denies", async () => {
+    const { asks, server, waitAsk } = await setup()
+    try {
+      const result = post(server.socket, "late.invalid")
+      const ask = await waitAsk()
+      const now = spyOn(Date, "now").mockReturnValue(ask.expires + 1)
+      try {
+        expect(asks.answer(ask.id, "allow_once")).toBe(false)
+      } finally {
+        now.mockRestore()
+      }
+      expect(await result).toBe("deny")
+    } finally {
+      await closeAll(server)
+    }
+  })
+
+  test("a webhook request that goes away cancels its ask", async () => {
+    const { events, asks, server, waitAsk } = await setup()
+    try {
+      const req = http.request({ socketPath: server.socket, method: "POST", path: "/" })
+      req.on("error", () => {})
+      req.end(JSON.stringify({ request: { host: "gone.invalid", port: 443 } }))
+      const ask = await waitAsk()
+      req.destroy()
+      while (!events.some((event) => event.name === "settled")) await Bun.sleep(5)
+      expect(events.at(-1)!.data).toEqual({ id: ask.id, decision: "deny" })
+      expect(asks.answer(ask.id, "allow_once")).toBe(false)
+    } finally {
+      await closeAll(server)
+    }
+  })
+
+  test("a newer deny rule wins over a pending approval", async () => {
+    const { asks, server, waitAsk } = await setup()
+    try {
+      for (const [i, decision] of (["allow_once", "allow_session", "always_allow"] as const).entries()) {
+        const host = `n${i}.invalid`
+        const result = post(server.socket, host)
+        const ask = await waitAsk(i)
+        addEntries("deny", [host])
+        expect(() => asks.answer(ask.id, decision)).toThrow(/denied by the current policy/)
+        expect(await result).toBe("deny")
+        expect(JSON.parse(fs.readFileSync(overridesFile(), "utf8")).deny).toContain(host)
+        expect(JSON.parse(fs.readFileSync(overridesFile(), "utf8")).allow ?? []).not.toContain(host)
+      }
+    } finally {
+      await closeAll(server)
+    }
+  })
+
+  test("a pending approval is denied once localhost is turned off", async () => {
+    const { asks, server, waitAsk } = await setup()
+    try {
+      const result = post(server.socket, "127.0.0.1")
+      const ask = await waitAsk()
+      setOverride("localhost", false)
+      expect(() => asks.answer(ask.id, "allow_once")).toThrow(CorralError)
+      expect(await result).toBe("deny")
+    } finally {
+      await closeAll(server)
+    }
+  })
+
+  test("requested hosts that are not a single host are denied without asking", async () => {
+    const { events, server } = await setup()
+    try {
+      for (const host of ["*", "*.example.com", "a b", "a/b", "exa*mple.com"]) expect(await post(server.socket, host)).toBe("deny")
+      expect(events).toEqual([])
+      expect(readLog(10).map((line) => JSON.parse(line).mode)).toEqual(["invalid", "invalid", "invalid", "invalid", "invalid"])
+    } finally {
+      await closeAll(server)
+    }
+  })
+
+  test("always_allow and always_deny refuse a host that is not a single host", async () => {
+    const events: any[] = []
+    const asks = createAsks(async (name, data) => void events.push({ name, data }))
+    for (const decision of ["always_allow", "always_deny"] as const) {
+      const result = asks.ask({ root: "/proj", host: "*", port: 443 })
+      const { id } = events.findLast((event) => event.name === "ask").data
+      expect(() => asks.answer(id, decision)).toThrow(CorralError)
+      expect(await result).toBeUndefined()
+    }
+    expect(fs.existsSync(overridesFile()) ? JSON.parse(fs.readFileSync(overridesFile(), "utf8")) : {}).toEqual({ unknown: "ask" })
+  })
+
+  test("closing denies what is pending and everything asked afterwards", async () => {
+    const { asks, events, server, waitAsk } = await setup()
+    try {
+      const a = post(server.socket, "a.invalid")
+      await waitAsk()
+      asks.close()
+      expect(await a).toBe("deny")
+      expect(events.at(-1)!.name).toBe("settled")
+      expect(await post(server.socket, "b.invalid")).toBe("deny")
+      expect(events.filter((event) => event.name === "ask")).toHaveLength(1)
+    } finally {
+      await closeAll(server)
+    }
+  })
+
+  test("instances do not resolve each other's ids", async () => {
+    const first = await setup()
+    const second = await setup()
+    try {
+      const a = post(first.server.socket, "a.invalid")
+      const askA = await first.waitAsk()
+      expect(second.asks.answer(askA.id, "allow_session")).toBe(false)
+      expect(await createHandlers(second.asks).answer({ id: askA.id, decision: "allow_session" }, context)).toEqual({ ok: false })
+      expect(first.asks.answer(askA.id, "allow_session")).toBe(true)
+      expect(await a).toBe("allow_session")
+    } finally {
+      await closeAll(first.server, second.server)
+    }
+  })
+})
+
+describe("rpc handlers", () => {
+  const handlers = createHandlers(createAsks(async () => {}))
+
+  test("policy, update and log", async () => {
+    const initial: any = await handlers.policy()
+    expect(initial.merged).toEqual({ preset: "developer", allow: [], deny: [], unknown: "ask", localhost: true })
+    expect(initial.overrides).toEqual({ unknown: "ask" })
+    const updated: any = await handlers.update({ preset: "minimal", add: { list: "allow", hosts: ["a.com", "b.com"] } }, context)
+    expect(updated.overrides).toEqual({ unknown: "ask", preset: "minimal", allow: ["a.com", "b.com"] })
+    expect(((await handlers.update({ add: { list: "deny", hosts: ["a.com"] }, localhost: false }, context)) as any).overrides).toEqual({
+      unknown: "ask",
+      preset: "minimal",
+      localhost: false,
+      allow: ["b.com"],
+      deny: ["a.com"],
+    })
+    expect(((await handlers.update({ forget: ["a.com", "b.com"] }, context)) as any).overrides.deny).toEqual([])
+    expect(await handlers.log({ count: 5 }, context)).toEqual({ entries: [] })
+  })
+
+  test("update applies to the latest overrides, not a snapshot", async () => {
+    await handlers.update({ add: { list: "allow", hosts: ["a.com"] } }, context)
+    addEntries("allow", ["b.com"])
+    expect(((await handlers.update({ add: { list: "allow", hosts: ["c.com"] } }, context)) as any).overrides.allow).toEqual(["a.com", "b.com", "c.com"])
+  })
+
+  test("invalid input becomes an invalid error carrying the message", async () => {
+    for (const bad of [{ preset: "nope" }, { add: { list: "allow", hosts: ["a b"] } }, { add: { list: "x", hosts: [] } }, { bogus: 1 }, { allow: ["a.com"] }, null]) {
+      expect(await handlers.update(bad, context)).toMatchObject({ type: "invalid", message: expect.any(String), data: {} })
+    }
+    expect(await handlers.update({ preset: "nope" }, context)).toMatchObject({ message: expect.stringContaining("preset") })
+    expect(await handlers.log({ count: 0 }, context)).toMatchObject({ type: "invalid" })
+    expect(await handlers.answer({ id: "x", decision: "maybe" }, context)).toMatchObject({ type: "invalid" })
+    expect(await handlers.answer({ id: "nope", decision: "deny" }, context)).toEqual({ ok: false })
+  })
+})

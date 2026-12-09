@@ -20,6 +20,7 @@ let shellHook: (event: any) => void
 let rejectPermission: Error | undefined
 let socket: string
 let cleanup: (() => Promise<void> | void) | void
+const rpc = { registered: [] as any[], disposed: 0 }
 
 const ctx: any = {
   location: { directory: root },
@@ -28,6 +29,12 @@ const ctx: any = {
   tool: {
     transform: async (callback: any) => (callback({ update: (id: string, fn: any) => tools[id] && fn(tools[id]) }), { dispose: async () => {} }),
     list: async () => Object.keys(tools).map((id) => ({ id })),
+  },
+  rpc: {
+    register: async (definition: any, handlers: any) => {
+      rpc.registered.push({ definition, handlers })
+      return { events: { emit: async () => {} }, dispose: async () => void rpc.disposed++ }
+    },
   },
   permission: {
     assert: async (input: any) => {
@@ -44,7 +51,9 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
+  const disposed = rpc.disposed
   await cleanup?.()
+  expect(rpc.disposed).toBe(disposed + 1)
   expect(fs.existsSync(socket)).toBe(false)
   fs.rmSync(root, { recursive: true, force: true })
   fs.rmSync(xdg, { recursive: true, force: true })
@@ -70,6 +79,15 @@ describe("shell hook", () => {
     })
     socket = event.env.CORRAL_APPROVAL_SOCKET!
     expect(fs.statSync(socket).isSocket()).toBe(true)
+  })
+})
+
+describe("desktop rpc", () => {
+  test("registers the corral definition with all its methods", () => {
+    expect(rpc.registered).toHaveLength(1)
+    const { definition, handlers } = rpc.registered[0]
+    expect(definition.id).toBe("corral")
+    expect(Object.keys(handlers).sort()).toEqual(Object.keys(definition.methods).sort())
   })
 })
 
@@ -360,11 +378,13 @@ describe("fail closed", () => {
     const badTools: Record<string, Tool> = { read: { execute: async () => "builtin" } }
     bad.shell = { hook: async (_n: string, cb: any) => ((hook = cb), { dispose: async () => {} }) }
     bad.tool = { ...ctx.tool, transform: async (cb: any) => (cb({ update: (id: string, fn: any) => badTools[id] && fn(badTools[id]) }), { dispose: async () => {} }) }
+    const before = rpc.disposed
     const dispose = await plugin.setup(bad)
     const event = { shell: "/bin/zsh", env: {} as Record<string, string | undefined> }
     hook(event)
     expect(event.shell).toBe(path.join(repo, "bin/corral-shell"))
     await expect(badTools.read!.execute({ path: "x" }, context)).rejects.toThrow(/refusing to sandbox/)
     await dispose?.()
+    expect(rpc.disposed).toBe(before + 1)
   })
 })

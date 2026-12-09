@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { spawn, type ChildProcess } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { projectsTemp, repo, seedProject, tempProject } from "./util.ts"
@@ -56,9 +56,9 @@ async function freePort(): Promise<number> {
   return port
 }
 
-async function api<T = any>(method: string, route: string, body?: unknown): Promise<T> {
+async function api<T = any>(method: string, route: string, body?: unknown, directory = project): Promise<T> {
   const url = new URL(route, baseUrl)
-  url.searchParams.set("location[directory]", project)
+  url.searchParams.set("location[directory]", directory)
   const response = await fetch(url, {
     method,
     headers: { authorization: `Basic ${btoa(`opencode:${password}`)}`, "content-type": "application/json" },
@@ -103,6 +103,11 @@ async function shell(command: string) {
 }
 
 beforeAll(async () => {
+  // The server reports a GUI only when the bundle exists.
+  if (!fs.existsSync(path.join(repo, "dist/gui-experimental.cjs"))) {
+    const build = spawnSync("bun", ["run", "build"], { cwd: repo, encoding: "utf8" })
+    if (build.status !== 0) throw new Error(`bun run build failed:\n${build.stdout}${build.stderr}`)
+  }
   seedProject(project)
   const verifyDir = path.join(state, "verify-tools")
   fs.mkdirSync(verifyDir, { recursive: true })
@@ -153,9 +158,72 @@ describe("opencode serve + corral", () => {
     const plugins = await api<any[]>("GET", "/api/plugin")
     expect(plugins.find((plugin) => plugin.id === "corral")).toMatchObject({
       source: { type: "local", path: repo },
-      features: { server: true },
+      features: { server: true, gui: true },
       state: { status: "active" },
     })
+  })
+
+  test("the corral rpc returns the default policy for the scratch XDG dirs", async () => {
+    const { output } = await api<{ output: any }>("POST", "/api/rpc/corral/policy", { input: {} })
+    expect(output.configFile).toBe(path.join(state, "config/corral/network.json"))
+    expect(output.overridesFile).toBe(path.join(state, "state/corral/network.json"))
+    expect(output.merged).toEqual({ preset: "developer", allow: [], deny: [], unknown: "allow", localhost: true })
+  })
+
+  test("an invalid update reaches the client as an error with the validation message", async () => {
+    const url = new URL("/api/rpc/corral/update", baseUrl)
+    url.searchParams.set("location[directory]", project)
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { authorization: `Basic ${btoa(`opencode:${password}`)}`, "content-type": "application/json" },
+      body: JSON.stringify({ input: { preset: "nope" } }),
+    })
+    expect(response.ok).toBe(false)
+    expect(await response.json()).toMatchObject({ type: "invalid", message: expect.stringContaining('"preset" must be one of') })
+    const { output } = await api<{ output: any }>("POST", "/api/rpc/corral/update", { input: { add: { list: "deny", hosts: ["e2e.invalid"] } } })
+    expect(output.overrides.deny).toEqual(["e2e.invalid"])
+    await api("POST", "/api/rpc/corral/update", { input: { forget: ["e2e.invalid"] } })
+  })
+
+  test("an ask is answered at the location it came from and by no other", async () => {
+    const other = tempProject("corral-e2e2-")
+    const stop = new AbortController()
+    try {
+      seedProject(other)
+      fs.writeFileSync(path.join(other, "opencode.json"), JSON.stringify({ plugins: [repo] }))
+      await waitFor("corral at the second location", async () => {
+        const plugins = await api<any[]>("GET", "/api/plugin", undefined, other)
+        return plugins.some((plugin) => plugin.id === "corral" && plugin.state.status === "active") ? true : undefined
+      })
+      await api("POST", "/api/rpc/corral/update", { input: { unknown: "ask" } })
+      const events = await fetch(new URL("/api/event?types=rpc.corral.ask", baseUrl), {
+        headers: { authorization: `Basic ${btoa(`opencode:${password}`)}` },
+        signal: stop.signal,
+      })
+      const asked = (async () => {
+        let text = ""
+        for await (const chunk of events.body!.pipeThrough(new TextDecoderStream())) {
+          text += chunk
+          const match = text.match(/data: (\{"[^\n]*rpc\.corral\.ask[^\n]*\})/)
+          if (match) return JSON.parse(match[1]!)
+        }
+      })()
+      const created = await api("POST", "/api/shell", { command: "curl -s -m 30 https://ask.invalid" }, other)
+      const event = await asked
+      expect(event.location.directory).toBe(other)
+      const answer = (location: string) =>
+        api<{ output: any }>("POST", "/api/rpc/corral/answer", { input: { id: event.data.id, decision: "deny" } }, location).then((result) => result.output)
+      expect(await answer(project)).toEqual({ ok: false })
+      expect(await answer(other)).toEqual({ ok: true })
+      await waitFor("the denied shell to exit", async () => {
+        const info = await api("GET", `/api/shell/${created.id}`, undefined, other)
+        return info.status === "running" ? undefined : true
+      })
+    } finally {
+      stop.abort()
+      await api("POST", "/api/rpc/corral/update", { input: { unknown: "allow" } })
+      fs.rmSync(other, { recursive: true, force: true })
+    }
   })
 
   test("shell commands run through corral-shell inside nono", async () => {
