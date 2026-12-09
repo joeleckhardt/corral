@@ -1,9 +1,10 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { spawnSync } from "node:child_process"
+import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
+import { spawn, spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { HelperClient } from "../src/helper-client.ts"
+import { addEntries, configFile, readLog, setOverride, startApprovalServer, type ApprovalServer } from "../src/network.ts"
 import type { PingResult } from "../src/types.ts"
 import { home, projectsTemp, repo, seedProject, sh, tempProject } from "./util.ts"
 
@@ -506,6 +507,13 @@ describe("helper inside nono", () => {
     expect((await helper.call<any>("ping")).cwd).toBe(root)
   })
 
+  test("the helper's profile blocks all network", async () => {
+    await helper.call("ping")
+    const args = spawnSync("ps", ["-o", "command=", "-p", String(helper.pid)], { encoding: "utf8" }).stdout
+    const profile = /--profile (\S+)/.exec(args)![1]!
+    expect(JSON.parse(fs.readFileSync(profile, "utf8")).network).toEqual({ block: true })
+  })
+
   test("an invalid root fails closed", async () => {
     const bad = new HelperClient("/")
     await expect(bad.call("ping")).rejects.toThrow(/refusing to sandbox/)
@@ -514,7 +522,19 @@ describe("helper inside nono", () => {
 
 describe("shell wrapper", () => {
   const shell = path.join(repo, "bin/corral-shell")
-  const baseEnv = { PATH: process.env.PATH!, HOME: home, TMPDIR: process.env.TMPDIR ?? os.tmpdir() }
+  // Outside every sandbox-writable location, as nono requires for the approval socket.
+  const xdg = projectsTemp(".corral-xdg-")
+  const xdgEnv = { XDG_CONFIG_HOME: path.join(xdg, "config"), XDG_STATE_HOME: path.join(xdg, "state") }
+  const baseEnv = { PATH: process.env.PATH!, HOME: home, TMPDIR: process.env.TMPDIR ?? os.tmpdir(), ...xdgEnv }
+  const saved = { config: process.env.XDG_CONFIG_HOME, state: process.env.XDG_STATE_HOME }
+  beforeAll(() => Object.assign(process.env, xdgEnv))
+  afterAll(() => {
+    for (const [name, value] of [["XDG_CONFIG_HOME", saved.config], ["XDG_STATE_HOME", saved.state]] as const) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    fs.rmSync(xdg, { recursive: true, force: true })
+  })
   const run = (command: string, env: Record<string, string> = {}, cwd = root, input?: string) =>
     spawnSync(shell, ["-c", command], { cwd, input, encoding: "utf8", env: { ...baseEnv, CORRAL_ROOT: root, ...env } })
 
@@ -670,5 +690,119 @@ describe("shell wrapper", () => {
     } finally {
       fs.rmSync(base, { recursive: true, force: true })
     }
+  })
+
+  describe("network", () => {
+    let approval: ApprovalServer
+    beforeAll(async () => {
+      approval = await startApprovalServer({ root })
+    })
+    afterAll(async () => {
+      await approval.close()
+      fs.rmSync(path.join(xdg, "state"), { recursive: true, force: true })
+    })
+    beforeEach(() => fs.rmSync(path.join(xdg, "state/corral/network.json"), { force: true }))
+
+    // spawnSync would block the approval server and the test's own HTTP server.
+    const runAsync = (command: string, env: Record<string, string> = {}) =>
+      new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(shell, ["-c", command], { cwd: root, env: { ...baseEnv, CORRAL_ROOT: root, CORRAL_APPROVAL_SOCKET: approval.socket, ...env } })
+        let stdout = ""
+        let stderr = ""
+        child.stdout.on("data", (chunk) => (stdout += chunk))
+        child.stderr.on("data", (chunk) => (stderr += chunk))
+        child.on("close", (status) => resolve({ status, stdout, stderr }))
+      })
+    const logged = () => readLog(100).map((line) => JSON.parse(line))
+
+    test("an unknown host is allowed and logged, or denied and logged, depending on the policy", async () => {
+      const before = logged().length
+      await runAsync("curl -s -m 10 https://allowed.invalid")
+      setOverride("unknown", "deny")
+      await runAsync("curl -s -m 10 https://denied.invalid")
+      const entries = logged().slice(before)
+      expect(entries).toContainEqual(expect.objectContaining({ host: "allowed.invalid", decision: "allow_session", mode: "allow", root }))
+      expect(entries).toContainEqual(expect.objectContaining({ host: "denied.invalid", decision: "deny", mode: "deny", root }))
+    })
+
+    test("a deny-listed host never reaches the approval server, and an allow-listed one neither", async () => {
+      addEntries("deny", ["blocked.invalid"])
+      addEntries("allow", ["listed.invalid"])
+      await runAsync("curl -s -m 10 https://blocked.invalid; curl -s -m 10 https://listed.invalid")
+      expect(logged().map((entry) => entry.host)).not.toContain("blocked.invalid")
+      expect(logged().map((entry) => entry.host)).not.toContain("listed.invalid")
+    })
+
+    test("localhost is reachable only when the policy says so", async () => {
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("from-host") })
+      try {
+        const url = `http://127.0.0.1:${server.port}`
+        expect((await runAsync(`curl -s -m 10 ${url}`)).stdout).toBe("from-host")
+        setOverride("localhost", false)
+        expect((await runAsync(`curl -s -m 10 ${url}`)).stdout).toBe("")
+      } finally {
+        await server.stop(true)
+      }
+    })
+
+    test("with localhost off, the proxy refuses loopback too and logs the denial", async () => {
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("from-host") })
+      try {
+        const url = `http://127.0.0.1:${server.port}`
+        setOverride("localhost", false)
+        const before = logged().length
+        const result = await runAsync(`curl -s -m 10 --noproxy '' -w '%{http_code}' ${url}; curl -s -m 10 --noproxy '' -w '%{http_code}' http://127.0.0.2:${server.port}`)
+        // 127.0.0.1 is refused by nono's deny list, 127.0.0.2 only by the approval server.
+        expect(result.stdout).toBe("403403")
+        expect(logged().slice(before)).toEqual([expect.objectContaining({ host: "127.0.0.2", decision: "deny", mode: "localhost" })])
+      } finally {
+        await server.stop(true)
+      }
+    })
+
+    test("the deny-only fallback blocks the internet, and keeps localhost when allowed", async () => {
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("from-host") })
+      try {
+        fs.mkdirSync(path.dirname(configFile()), { recursive: true })
+        fs.writeFileSync(configFile(), JSON.stringify({ preset: "none", unknown: "deny", deny: ["blocked.invalid"] }))
+        const env = { CORRAL_APPROVAL_SOCKET: "" }
+        const run = (command: string) => runAsync(command, env)
+        expect((await run(`curl -s -m 10 -o /dev/null -w '%{http_code}' https://example.com; echo; curl -s -m 10 http://127.0.0.1:${server.port}`)).stdout).toBe("000\nfrom-host")
+      } finally {
+        fs.rmSync(configFile(), { force: true })
+        await server.stop(true)
+      }
+    })
+
+    test("NONO_* variables from the session do not lift the policy", async () => {
+      fs.mkdirSync(path.dirname(configFile()), { recursive: true })
+      fs.writeFileSync(configFile(), JSON.stringify({ preset: "none", unknown: "deny", localhost: false }))
+      try {
+        const result = await runAsync("curl -s -m 10 -o /dev/null -w '%{http_code}' https://example.com", { NONO_ALLOW_NET: "1", CORRAL_APPROVAL_SOCKET: "" })
+        expect(result.stdout).toBe("000")
+      } finally {
+        fs.rmSync(configFile(), { force: true })
+      }
+    })
+
+    test("an invalid policy file makes the command refuse to run", async () => {
+      fs.mkdirSync(path.dirname(configFile()), { recursive: true })
+      fs.writeFileSync(configFile(), '{ "unknown": "sometimes" }')
+      try {
+        const result = await runAsync("echo SHOULD-NOT-RUN")
+        expect(result.status).toBe(126)
+        expect(result.stdout).toBe("")
+        expect(result.stderr).toContain(configFile())
+      } finally {
+        fs.rmSync(configFile())
+      }
+    })
+
+    test("the sandbox cannot write the overrides file", async () => {
+      setOverride("unknown", "allow")
+      const result = await runAsync(`echo '{}' > ${path.join(xdg, "state/corral/network.json")}`)
+      expect(result.stderr).toContain("Operation not permitted")
+      expect(fs.readFileSync(path.join(xdg, "state/corral/network.json"), "utf8")).toContain("allow")
+    })
   })
 })

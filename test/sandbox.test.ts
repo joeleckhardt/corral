@@ -4,8 +4,10 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { buildNonoCommand, buildSeatbeltRules, CorralError, packageRoot, readSmallRegularFile, resolveGitCommonDir, scrubEnv, validateRoot } from "../src/sandbox.ts"
+import { configDir, stateDir } from "../src/xdg.ts"
 import { home, sh, tempProject } from "./util.ts"
 
+const network = { block: true }
 const cleanup: string[] = []
 const scratch = (prefix?: string) => {
   const dir = tempProject(prefix)
@@ -68,7 +70,7 @@ describe("validateRoot", () => {
 })
 
 describe("scrubEnv", () => {
-  test("removes secret-looking variables and CORRAL_* handoff variables", () => {
+  test("removes secret-looking variables, CORRAL_* handoff variables and NONO_* controls", () => {
     const scrubbed = scrubEnv({
       OPENAI_API_KEY: "a",
       ANTHROPIC_API_KEY: "a",
@@ -85,6 +87,8 @@ describe("scrubEnv", () => {
       NPM_TOKEN: "a",
       CORRAL_ROOT: "/x",
       CORRAL_REAL_SHELL: "/bin/zsh",
+      NONO_ALLOW_NET: "1",
+      NONO_PROFILE: "x",
       PATH: "/bin",
       HOME: "/h",
       TERM: "xterm",
@@ -193,6 +197,28 @@ describe("seatbelt rules", () => {
     expect(rules).toContain(`(literal "${path.join(dir, ".git/config.worktree")}")`)
   })
 
+  test("protect corral's config and state directories", () => {
+    const rules = buildSeatbeltRules(scratch()).join("\n")
+    expect(rules).toContain(`(subpath "${configDir()}")`)
+    expect(rules).toContain(`(subpath "${stateDir()}")`)
+  })
+
+  test("a symlinked policy file also protects its target", () => {
+    const base = scratch()
+    const real = path.join(base, "policy.json")
+    fs.writeFileSync(real, "{}")
+    fs.mkdirSync(path.join(base, "config"))
+    fs.symlinkSync(real, path.join(base, "config/network.json"))
+    const saved = process.env.CORRAL_CONFIG_DIR
+    process.env.CORRAL_CONFIG_DIR = path.join(base, "config")
+    try {
+      expect(buildSeatbeltRules(scratch())).toContain(`(deny file-write* (literal "${real}"))`)
+    } finally {
+      if (saved === undefined) delete process.env.CORRAL_CONFIG_DIR
+      else process.env.CORRAL_CONFIG_DIR = saved
+    }
+  })
+
   test("symlinked protected paths also protect their real targets", () => {
     const dir = scratch()
     fs.writeFileSync(path.join(dir, "real"), "")
@@ -210,13 +236,13 @@ describe("nono profile", () => {
   test("the generated profile validates and the command line targets it", () => {
     const dir = scratch()
     sh(dir, "git init -q .")
-    const command = buildNonoCommand({ root: dir, command: "/bin/sh", args: ["-c", "true"] })
+    const command = buildNonoCommand({ root: dir, command: "/bin/sh", args: ["-c", "true"], network })
     expect(command.args.slice(0, 5)).toEqual(["run", "--silent", "--no-diagnostics", "--profile", command.profilePath])
     expect(command.args).toContain("--allow")
     expect(command.args).not.toContain("--workdir")
     expect(command.profilePath.startsWith(path.join(home, ".local/state/corral/profiles"))).toBe(true)
     expect(command.args.slice(-4)).toEqual(["--", "/bin/sh", "-c", "true"])
-    const withRead = buildNonoCommand({ root: dir, command: "/bin/sh", readFiles: ["/bin/sh"] })
+    const withRead = buildNonoCommand({ root: dir, command: "/bin/sh", readFiles: ["/bin/sh"], network })
     expect(withRead.args).toContain("--read-file")
     expect(withRead.args[withRead.args.indexOf("--read-file") + 1]).toBe("/bin/sh")
     const result = spawnSync(command.bin, ["profile", "validate", command.profilePath], { encoding: "utf8" })
@@ -225,7 +251,7 @@ describe("nono profile", () => {
   })
 
   test("fails closed for invalid roots and a missing nono", () => {
-    expect(() => buildNonoCommand({ root: "/", command: "/bin/sh" })).toThrow(CorralError)
-    expect(() => buildNonoCommand({ root: scratch(), command: "/bin/sh", options: { nonoBin: "/nonexistent/nono" } })).toThrow(/nono not found/)
+    expect(() => buildNonoCommand({ root: "/", command: "/bin/sh", network })).toThrow(CorralError)
+    expect(() => buildNonoCommand({ root: scratch(), command: "/bin/sh", network, options: { nonoBin: "/nonexistent/nono" } })).toThrow(/nono not found/)
   })
 })

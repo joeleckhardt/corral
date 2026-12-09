@@ -3,9 +3,11 @@ import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { parsePatch, PatchError } from "./patch.ts"
+import { startApprovalServer, type ApprovalServer } from "./network.ts"
 import { HelperClient, HelperError } from "./helper-client.ts"
 import type { EditResult, PlanResult, ReadResult } from "./types.ts"
 import { CorralError, displayPath, isSecretEnvName, packageRoot, type SandboxOptions } from "./sandbox.ts"
+import { configDir, stateDir } from "./xdg.ts"
 
 const corralShell = path.join(packageRoot, "bin/corral-shell")
 
@@ -24,6 +26,20 @@ export default Plugin.define({
       nonoBin: typeof ctx.options.nonoBin === "string" ? ctx.options.nonoBin : undefined,
     }
     const helper = new HelperClient(root, options)
+    // Without the server, unknown hosts follow the policy but cannot be logged or asked about.
+    let approval: ApprovalServer | undefined
+    try {
+      approval = await startApprovalServer({ root })
+    } catch (error) {
+      console.error(`corral: network approval server not started: ${(error as Error).message}`)
+    }
+    // A failed registration must not leave the approval socket behind.
+    const fail = async (error: unknown): Promise<never> => {
+      await approval?.close()
+      throw error
+    }
+    // The wrapper takes policy paths and the socket from here, never from the session-influenced environment.
+    const dirs = { CORRAL_CONFIG_DIR: configDir(), CORRAL_STATE_DIR: stateDir() }
 
     const call = async <T,>(method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<T> => {
       try {
@@ -64,8 +80,11 @@ export default Plugin.define({
       event.env.CORRAL_ROOT = root
       if (options.allowedRoots) event.env.CORRAL_ALLOWED_ROOTS = options.allowedRoots.join(path.delimiter)
       if (options.nonoBin) event.env.CORRAL_NONO_BIN = options.nonoBin
+      Object.assign(event.env, dirs)
+      if (approval) event.env.CORRAL_APPROVAL_SOCKET = approval.socket
+      else delete event.env.CORRAL_APPROVAL_SOCKET
       event.shell = corralShell
-    })
+    }).catch(fail)
 
     const editFiles = (plan: PlanResult) =>
       plan.files.map((file) => ({
@@ -212,9 +231,9 @@ export default Plugin.define({
           }
         }
       })
-    })
+    }).catch(fail)
 
-    const tools = new Set((await ctx.tool.list()).map((tool) => tool.id))
+    const tools = new Set((await ctx.tool.list().catch(fail)).map((tool) => tool.id))
     for (const name of ["read", "edit", "write", "patch"]) {
       if (!tools.has(name)) console.error(`corral: built-in tool "${name}" not found; it cannot be sandboxed`)
     }
@@ -223,6 +242,7 @@ export default Plugin.define({
       await shellHook.dispose()
       await transform.dispose()
       await helper.dispose()
+      await approval?.close()
     }
   },
 })

@@ -31,6 +31,41 @@ Pass options with the object form:
 - **Launcher:** `bin/corral` starts Bun from the package directory with `--no-env-file`, so a workspace `bunfig.toml` (with `preload`) or `.env` is never loaded outside the sandbox. The shell keeps the requested working directory if it is inside the root and refuses one outside it.
 - **Fail closed once active:** hooks are always installed. An invalid root, a missing `nono` or a crashed helper makes the call fail with a readable error. Nothing falls back to an unsandboxed path after the plugin has loaded.
 
+## Network
+
+Network access goes through nono's proxy. Known sites pass, a deny list is blocked, and everything else follows a default. Two optional JSON files hold the policy, all fields optional:
+
+- `~/.config/corral/network.json`: yours to edit (a read-only Nix symlink works). `$XDG_CONFIG_HOME` is honoured.
+- `~/.local/state/corral/network.json`: overrides written by `corral net`. `$XDG_STATE_HOME` is honoured. Decisions are appended to `network-log.jsonl` next to it.
+
+```json
+{
+  "preset": "developer",
+  "allow": ["*.mycompany.dev"],
+  "deny": ["pastebin.com"],
+  "unknown": "allow",
+  "localhost": true
+}
+```
+
+- `preset`: a nono network profile (`minimal`, `developer`, `claude-code`, `codex`, `opencode`, `enterprise`) or `none`.
+- `allow` / `deny`: hostname patterns only: `example.com`, `*.example.com` (subdomains), `jenkins.*.ci.example.com` (a whole-label `*` matches one label), `*`, IPv4 and IPv6 addresses. No URLs, paths or ports. Deny wins. The lists of both files are merged; `preset`, `unknown` and `localhost` from the overrides win.
+- `unknown`: `allow` (and log), `deny` or `ask` for hosts on neither list. The default is `allow`.
+- `localhost`: lets the sandbox connect to and listen on localhost ports (default `true`; without it the agent cannot reach its own dev server). Off also denies loopback addresses through the proxy. macOS Seatbelt cannot restrict binding by address, so with `true` sandboxed processes can listen on all interfaces, and a dev server the agent starts may be reachable from the LAN.
+
+The policy is re-read for every command, and the plugin's approval server re-reads it for every host nono hasn't decided: a host on the current deny list is refused, one on the current allow list is granted, and the rest follow `unknown`. A running command keeps the policy it started with for hosts on its static lists and for hosts it was already granted; changes apply to new commands and to new unknown hosts. An invalid, unreadable or oversized (over 64 KiB) file makes shell commands refuse to run. The shell wrapper takes the policy locations and the approval socket from the plugin, not from the session's environment, and `NONO_*` variables are dropped. The file helper never has network access.
+
+```fish
+bin/corral net show
+bin/corral net allow api.linear.app
+bin/corral net deny pastebin.com
+bin/corral net forget pastebin.com
+bin/corral net unknown deny
+bin/corral net localhost off
+bin/corral net preset minimal
+bin/corral net log 20
+```
+
 ## Known limitations
 
 - Only `shell`, `read`, `edit`, `write` and `patch` are covered. `glob`, `grep`, `webfetch`, MCP servers, LSP and formatters still run unsandboxed in the server.
@@ -39,7 +74,7 @@ Pass options with the object form:
 - The Desktop terminal pane (PTYs) does not go through `shell.create.before` and is not sandboxed.
 - OpenCode can run the first shell command at a location before its plugins finish loading (a cold-start race in OpenCode v2's plugin lifecycle). That command then runs with the normal, unsandboxed shell, so the fail-closed behaviour only applies once the plugin is active. See the e2e test.
 - Setting `corral-shell` as the shell changes OpenCode's shell detection after the hook (for example shell-specific syntax handling). This is untested in Desktop and needs investigation.
-- No network policy or credential proxy yet. Nono's default network access applies.
+- Network policy only covers the shell. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect at all, macOS DNS lookups still go out, and `unknown: "ask"` denies until the desktop prompt exists. `webfetch` and MCP servers are not covered, and there is no credential proxy.
 - Signed commits through 1Password's `op-ssh-sign` fail inside the sandbox.
 - macOS only.
 

@@ -2,8 +2,14 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import plugin from "../src/index.ts"
-import { repo, seedProject, tempProject } from "./util.ts"
+import { configDir, stateDir } from "../src/xdg.ts"
+import { projectsTemp, repo, seedProject, tempProject } from "./util.ts"
 
+// Outside the real ~/.config/corral, and outside /private, where nono refuses to keep its state.
+const xdg = projectsTemp(".corral-xdg-")
+const saved = { config: process.env.XDG_CONFIG_HOME, state: process.env.XDG_STATE_HOME }
+process.env.XDG_CONFIG_HOME = path.join(xdg, "c")
+process.env.XDG_STATE_HOME = path.join(xdg, "s")
 const root = tempProject("corral-plugin-")
 const file = (name: string) => path.join(root, name)
 
@@ -12,6 +18,7 @@ const tools: Record<string, Tool> = Object.fromEntries(["read", "edit", "write",
 const asserts: any[] = []
 let shellHook: (event: any) => void
 let rejectPermission: Error | undefined
+let socket: string
 let cleanup: (() => Promise<void> | void) | void
 
 const ctx: any = {
@@ -38,7 +45,13 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await cleanup?.()
+  expect(fs.existsSync(socket)).toBe(false)
   fs.rmSync(root, { recursive: true, force: true })
+  fs.rmSync(xdg, { recursive: true, force: true })
+  for (const [name, value] of [["XDG_CONFIG_HOME", saved.config], ["XDG_STATE_HOME", saved.state]] as const) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
 })
 
 describe("shell hook", () => {
@@ -46,7 +59,28 @@ describe("shell hook", () => {
     const event = { shell: "/bin/zsh", env: { PATH: "/bin", OPENAI_API_KEY: "k", MY_SECRET: "s", KEEP: "1" } as Record<string, string | undefined> }
     shellHook(event)
     expect(event.shell).toBe(path.join(repo, "bin/corral-shell"))
-    expect(event.env).toEqual({ PATH: "/bin", KEEP: "1", CORRAL_ROOT: root, CORRAL_REAL_SHELL: "/bin/zsh" })
+    expect(event.env).toEqual({
+      PATH: "/bin",
+      KEEP: "1",
+      CORRAL_ROOT: root,
+      CORRAL_REAL_SHELL: "/bin/zsh",
+      CORRAL_CONFIG_DIR: configDir(),
+      CORRAL_STATE_DIR: stateDir(),
+      CORRAL_APPROVAL_SOCKET: event.env.CORRAL_APPROVAL_SOCKET!,
+    })
+    socket = event.env.CORRAL_APPROVAL_SOCKET!
+    expect(fs.statSync(socket).isSocket()).toBe(true)
+  })
+})
+
+describe("shell hook environment", () => {
+  test("policy paths and the socket are always the plugin's own", () => {
+    const forged = { CORRAL_APPROVAL_SOCKET: "/tmp/evil.sock", CORRAL_STATE_DIR: "/tmp/evil-state", CORRAL_CONFIG_DIR: "/tmp/evil-config" }
+    const event = { shell: "/bin/zsh", env: { ...forged } as Record<string, string | undefined> }
+    shellHook(event)
+    expect(event.env.CORRAL_APPROVAL_SOCKET).toBe(socket)
+    expect(event.env.CORRAL_STATE_DIR).toBe(stateDir())
+    expect(event.env.CORRAL_CONFIG_DIR).toBe(configDir())
   })
 })
 

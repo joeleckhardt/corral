@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
+import { loadPolicy, nonoNetwork } from "./network.ts"
 import { buildNonoCommand, CorralError, scrubEnv } from "./sandbox.ts"
 
 function fail(message: string, code = 126): never {
@@ -44,6 +45,7 @@ export function runShellWrap(args: string[]): void {
       root: env.CORRAL_ROOT,
       command: resolveRealShell(env.CORRAL_REAL_SHELL),
       args,
+      network: nonoNetwork(loadPolicy(), env.CORRAL_APPROVAL_SOCKET),
       options,
     })
     cwd = resolveCwd(nono.root, env.CORRAL_CWD ?? process.cwd())

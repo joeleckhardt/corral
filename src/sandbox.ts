@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { configDir, POLICY_NAME, stateDir } from "./xdg.ts"
 
 export class CorralError extends Error {
   constructor(message: string) {
@@ -156,8 +157,13 @@ export function buildSeatbeltRules(root: string, gitCommonDir?: string | null, p
   const q = JSON.stringify
   const packageReal = fs.realpathSync(packageRoot)
   if (UNSAFE_PATH.test(packageReal)) throw new CorralError(`corral install path contains unsupported characters: ${packageReal}`)
+  const corralDirs = [configDir(), stateDir()].map((dir) => realpathIfExists(dir) ?? dir)
+  for (const dir of corralDirs) {
+    if (UNSAFE_PATH.test(dir)) throw new CorralError(`corral directory contains unsupported characters: ${dir}`)
+  }
   const rules = [
     `(deny file-write* (subpath ${q(protectedDir)}))`,
+    ...corralDirs.map((dir) => `(deny file-write* (subpath ${q(dir)}))`),
     `(deny file-write* (subpath ${q(packageReal)}))`,
     `(deny file-write* (subpath ${q(path.join(root, ".git/hooks"))}))`,
     `(deny file-write* (literal ${q(path.join(root, ".git/config"))}))`,
@@ -181,6 +187,12 @@ export function buildSeatbeltRules(root: string, gitCommonDir?: string | null, p
     rules.push(`(deny file-write* (${kind} ${q(real)}))`)
   }
 
+  // A policy file that is a symlink would leave its target writable under the real path.
+  for (const file of corralDirs.map((dir) => path.join(dir, POLICY_NAME))) {
+    const real = realpathIfExists(file)
+    if (real && real !== file && !UNSAFE_PATH.test(real)) rules.push(`(deny file-write* (literal ${q(real)}))`)
+  }
+
   if (gitCommonDir) {
     rules.push(`(deny file-write* (subpath ${q(path.join(gitCommonDir, "hooks"))}))`)
     rules.push(`(deny file-write* (literal ${q(path.join(gitCommonDir, "config"))}))`)
@@ -191,7 +203,7 @@ export function buildSeatbeltRules(root: string, gitCommonDir?: string | null, p
 }
 
 /** Writes the per-root nono profile (content-addressed, so concurrent writers agree) and returns its path. */
-export function writeRuntimeProfile(root: string, gitCommonDir: string | null): string {
+export function writeRuntimeProfile(root: string, gitCommonDir: string | null, network: Record<string, unknown>): string {
   const dir = profileDir()
   const profile = {
     extends: "default",
@@ -204,6 +216,7 @@ export function writeRuntimeProfile(root: string, gitCommonDir: string | null): 
       read_file: ["$HOME/.gitconfig.local"],
     },
     workdir: { access: "none" },
+    network,
     unsafe_macos_seatbelt_rules: buildSeatbeltRules(root, gitCommonDir, dir),
   }
   const json = JSON.stringify(profile, null, 2)
@@ -224,14 +237,14 @@ export function isSecretEnvName(name: string): boolean {
   return SECRET_NAME.test(name) || SECRET_PREFIX.test(name) || SECRET_EXACT.has(name.toUpperCase())
 }
 
-/** Drops secret-looking variables and corral's own handoff variables. */
+/** Drops secret-looking variables, corral's own handoff variables and nono's `NONO_*` controls (an inherited `NONO_ALLOW_NET` would lift the network policy). */
 export function scrubEnv(
   env: Record<string, string | undefined>,
   keep: readonly string[] = [],
 ): Record<string, string> {
   const result: Record<string, string> = {}
   for (const [name, value] of Object.entries(env)) {
-    if (value === undefined || name.startsWith("CORRAL_")) continue
+    if (value === undefined || name.startsWith("CORRAL_") || name.startsWith("NONO_")) continue
     if (isSecretEnvName(name) && !keep.includes(name)) continue
     result[name] = value
   }
@@ -262,6 +275,8 @@ export function buildNonoCommand(input: {
   command: string
   args?: string[]
   readFiles?: string[]
+  /** The profile's `network` section. */
+  network: Record<string, unknown>
   options?: SandboxOptions
 }): NonoCommand {
   const options = input.options ?? {}
@@ -269,7 +284,7 @@ export function buildNonoCommand(input: {
   const bin = findNono(options)
   const root = validateRoot(input.root, options)
   const gitCommonDir = resolveGitCommonDir(root)
-  const profilePath = writeRuntimeProfile(root, gitCommonDir)
+  const profilePath = writeRuntimeProfile(root, gitCommonDir, input.network)
   return {
     bin,
     profilePath,
