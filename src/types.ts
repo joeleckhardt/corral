@@ -44,3 +44,19 @@ export interface EditResult {
   deletions: number
   hash: string
 }
+
+export interface PlanFile {
+  resolvedPath: string
+  relativePath: string
+  status: "added" | "modified" | "deleted"
+  patch: string
+  additions: number
+  deletions: number
+}
+
+/** Result of `write` and `patch`; `hashes` (by resolved path) go back with the commit. `paths` are every path touched, in order. */
+export interface PlanResult {
+  files: PlanFile[]
+  paths: string[]
+  hashes: Record<string, string>
+}

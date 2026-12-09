@@ -192,7 +192,7 @@ describe("opencode serve + corral", () => {
     expect(result.output).not.toContain("CORRAL_")
   })
 
-  describe("replaced read and edit tools", () => {
+  describe("replaced file tools", () => {
     test("reading a project file goes through corral's sandboxed read", async () => {
       const run = await tool("read", { path: "hello.txt" })
       expect(run.error).toBeUndefined()
@@ -226,6 +226,49 @@ describe("opencode serve + corral", () => {
         const run = await tool("edit", { path: target, oldString: "[core]", newString: "[evil]" })
         expect(run.error, target).toContain("Sandbox denied edit")
       }
+    })
+
+    test("writing a file evaluates the edit permission with a patch and creates it", async () => {
+      const run = await tool("write", { path: "made/w.txt", content: "written\n" })
+      expect(run.error).toBeUndefined()
+      expect(run.result!.output).toBe("Created file successfully: made/w.txt")
+      expect(run.evaluations).toHaveLength(1)
+      expect(run.evaluations[0]).toMatchObject({ action: "edit", resources: ["made/w.txt"] })
+      expect(run.evaluations[0]!.metadata.files[0]).toMatchObject({ file: "made/w.txt", status: "added", additions: 1, deletions: 0 })
+      expect(fs.readFileSync(path.join(project, "made/w.txt"), "utf8")).toBe("written\n")
+    })
+
+    test("writing .envrc is denied by the sandbox", async () => {
+      const run = await tool("write", { path: ".envrc", content: "evil\n" })
+      expect(run.error).toContain("Sandbox denied write")
+      expect(fs.readFileSync(path.join(project, ".envrc"), "utf8")).toBe("")
+    })
+
+    test("a patch evaluates one edit permission for all files and applies them", async () => {
+      const text = [
+        "*** Begin Patch",
+        "*** Add File: p-added.txt",
+        "+added",
+        "*** Update File: hello.txt",
+        "-alpha",
+        "+ALPHA",
+        "*** End Patch",
+      ].join("\n")
+      const run = await tool("patch", { patchText: text })
+      expect(run.error).toBeUndefined()
+      expect(run.result!.content).toBe("Success. Updated the following files:\nA p-added.txt\nM hello.txt")
+      expect(run.evaluations).toHaveLength(1)
+      expect(run.evaluations[0]).toMatchObject({ action: "edit", resources: ["p-added.txt", "hello.txt"] })
+      expect(fs.readFileSync(path.join(project, "p-added.txt"), "utf8")).toBe("added\n")
+      expect(fs.readFileSync(path.join(project, "hello.txt"), "utf8")).toBe("ALPHA\nBETA\ngamma\n")
+    })
+
+    test("patching .envrc is denied by the sandbox and nothing else is written", async () => {
+      const text = ["*** Begin Patch", "*** Add File: p-other.txt", "+x", "*** Add File: .envrc", "+evil", "*** End Patch"].join("\n")
+      const run = await tool("patch", { patchText: text })
+      expect(run.error).toContain("Sandbox denied patch")
+      expect(fs.existsSync(path.join(project, "p-other.txt"))).toBe(false)
+      expect(fs.readFileSync(path.join(project, ".envrc"), "utf8")).toBe("")
     })
   })
 })

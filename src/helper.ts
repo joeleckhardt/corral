@@ -5,7 +5,8 @@ import path from "node:path"
 import readline from "node:readline"
 import { displayPath } from "./sandbox.ts"
 import { unifiedDiff } from "./diff.ts"
-import type { EditResult, PingResult, ReadResult } from "./types.ts"
+import { applyChunks, parsePatch, PatchError } from "./patch.ts"
+import type { EditResult, PingResult, PlanFile, PlanResult, ReadResult } from "./types.ts"
 
 const MAX_LIMIT = 2000
 const MAX_BYTES = 50 * 1024
@@ -50,10 +51,14 @@ function expandTilde(input: string): string {
 }
 
 /** Resolves against the root and shows paths relative to it, like OpenCode's own tools. */
-function resolvePath(params: Params): { resolved: string; display: string } {
+function resolveTarget(params: Params, input: string): { resolved: string; display: string } {
   const root = params.root === undefined ? process.cwd() : str(params, "root")
-  const resolved = path.resolve(root, expandTilde(str(params, "path")))
+  const resolved = path.resolve(root, expandTilde(input))
   return { resolved, display: displayPath(root, resolved) }
+}
+
+function resolvePath(params: Params): { resolved: string; display: string } {
+  return resolveTarget(params, str(params, "path"))
 }
 
 function sha256(data: string | Uint8Array): string {
@@ -268,43 +273,220 @@ function applyEdit(content: string, params: Params): { next: string; replacement
   throw new HelperError("oldString not found in file", "ENOMATCH")
 }
 
+/**
+ * Opens a regular UTF-8 text file that is about to be changed; the caller closes the fd. The hash pins device,
+ * inode and content. A file with several names is refused: the sandbox checks paths, so another name could
+ * lead to a protected file.
+ */
+function openText(resolved: string, display: string, verb: string, flags: number): { fd: number; text: string; hash: string } {
+  const kind = fs.statSync(resolved)
+  if (!kind.isFile()) throw new HelperError(`Cannot ${verb} special file: ${display}`, "EINVAL")
+  const fd = fs.openSync(resolved, flags | fs.constants.O_NONBLOCK)
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile()) throw new HelperError(`Cannot ${verb} special file: ${display}`, "EINVAL")
+    checkSize(display, stat.size)
+    if (stat.nlink > 1) throw new HelperError(`Cannot ${verb} ${display}: it has multiple hard links`, "EINVAL")
+    const raw = readFd(fd, stat.size)
+    let text: string
+    try {
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw)
+    } catch {
+      throw new HelperError(`Cannot ${verb} ${display}: it is not valid UTF-8`, "EBINARY")
+    }
+    return { fd, text, hash: `${stat.dev}:${stat.ino}:${sha256(raw)}` }
+  } catch (error) {
+    fs.closeSync(fd)
+    throw error
+  }
+}
+
+function checkSize(display: string, size: number): void {
+  if (size > MAX_FILE_BYTES) throw new HelperError(`${display} is too large (${size} bytes, limit ${MAX_FILE_BYTES})`, "EFBIG")
+}
+
+function writeFd(fd: number, text: string): void {
+  const bytes = Buffer.from(text)
+  fs.ftruncateSync(fd, 0)
+  let written = 0
+  while (written < bytes.length) written += fs.writeSync(fd, bytes, written, bytes.length - written, written)
+}
+
 function edit(params: Params): EditResult {
   const { resolved, display } = resolvePath(params)
   const dryRun = params.dryRun === true
-  const kind = fs.statSync(resolved)
-  if (!kind.isFile()) throw new HelperError(`Cannot edit special file: ${display}`, "EINVAL")
-  const fd = fs.openSync(resolved, fs.constants.O_RDWR | fs.constants.O_NONBLOCK)
+  const { fd, text: before, hash } = openText(resolved, display, "edit", fs.constants.O_RDWR)
   try {
-    const stat = fs.fstatSync(fd)
-    if (!stat.isFile()) throw new HelperError(`Cannot edit special file: ${display}`, "EINVAL")
-    if (stat.size > MAX_FILE_BYTES) throw new HelperError(`${display} is too large (${stat.size} bytes, limit ${MAX_FILE_BYTES})`, "EFBIG")
-    const raw = readFd(fd, stat.size)
-    let before: string
-    try {
-      before = new TextDecoder("utf-8", { fatal: true }).decode(raw)
-    } catch {
-      throw new HelperError(`Cannot edit ${display}: it is not valid UTF-8`, "EBINARY")
-    }
-    const hash = `${stat.dev}:${stat.ino}:${sha256(raw)}`
     if (!dryRun && params.expectedHash !== undefined && params.expectedHash !== hash) {
       throw new HelperError(`${display} changed while the edit was pending; read it again and retry`, "ECHANGED")
     }
     const { next, replacements } = applyEdit(before, params)
     const diff = unifiedDiff(display, before, next)
     // In place through the verified fd, so the file keeps its inode and mode.
-    if (!dryRun) {
-      const bytes = Buffer.from(next)
-      fs.ftruncateSync(fd, 0)
-      let written = 0
-      while (written < bytes.length) written += fs.writeSync(fd, bytes, written, bytes.length - written, written)
-    }
+    if (!dryRun) writeFd(fd, next)
     return { resolvedPath: resolved, relativePath: display, replacements, ...diff, hash }
   } finally {
     fs.closeSync(fd)
   }
 }
 
-function handle(method: string, params: Params): PingResult | ReadResult | EditResult {
+interface Snapshot {
+  fd?: number
+  hash: string
+  display: string
+}
+
+interface Change {
+  resolved: string
+  after?: string
+  moveTo?: string
+}
+
+interface Planned {
+  files: PlanFile[]
+  paths: string[]
+  changes: Change[]
+}
+
+/** Reads a path's text for planning; undefined when it does not exist. `writable` paths stay open for in-place writes. */
+type ReadPath = (resolved: string, display: string, writable: boolean) => string | undefined
+
+/**
+ * Two-phase change of one or more files. The dry run reports the plan and a hash per path; the commit
+ * re-verifies every hash before writing anything, so a path that changed in between is never overwritten.
+ */
+function changeFiles(params: Params, noun: string, plan: (read: ReadPath) => Planned): PlanResult {
+  const dryRun = params.dryRun === true
+  const expected = params.expectedHashes
+  if (!dryRun && !isPlainObject(expected)) throw new HelperError("expectedHashes must be an object", "EINVAL")
+  const snapshots = new Map<string, Snapshot>()
+  // Checked as each path is read, before the patch is applied to what may be different content.
+  const verify = (resolved: string, display: string, hash: string) => {
+    if (!dryRun && (expected as Params)[resolved] !== hash) {
+      throw new HelperError(`${display} changed while the ${noun} was pending; read it again and retry`, "ECHANGED")
+    }
+  }
+  try {
+    const planned = plan((resolved, display, writable) => {
+      if (!fs.statSync(resolved, { throwIfNoEntry: false })) {
+        verify(resolved, display, "absent")
+        snapshots.set(resolved, { hash: "absent", display })
+        return undefined
+      }
+      const { fd, text, hash } = openText(resolved, display, noun, writable && !dryRun ? fs.constants.O_RDWR : fs.constants.O_RDONLY)
+      try {
+        verify(resolved, display, hash)
+      } catch (error) {
+        fs.closeSync(fd)
+        throw error
+      }
+      if (!writable || dryRun) fs.closeSync(fd)
+      snapshots.set(resolved, { fd: writable && !dryRun ? fd : undefined, hash, display })
+      return text
+    })
+    const hashes: Record<string, string> = {}
+    for (const [resolved, snap] of snapshots) hashes[resolved] = snap.hash
+    if (!dryRun) {
+      for (const { resolved, after, moveTo } of planned.changes) {
+        const snap = snapshots.get(resolved)!
+        if (after === undefined) fs.unlinkSync(resolved)
+        else if (snap.fd !== undefined) writeFd(snap.fd, after)
+        else createFile(resolved, after, snap.display, noun)
+        if (moveTo !== undefined) {
+          fs.mkdirSync(path.dirname(moveTo), { recursive: true })
+          fs.renameSync(resolved, moveTo)
+        }
+      }
+    }
+    return { files: planned.files, paths: planned.paths, hashes }
+  } finally {
+    for (const snap of snapshots.values()) if (snap.fd !== undefined) fs.closeSync(snap.fd)
+  }
+}
+
+function createFile(resolved: string, text: string, display: string, noun: string): void {
+  const open = () => fs.openSync(resolved, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o666)
+  let fd: number
+  try {
+    try {
+      fd = open()
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      fs.mkdirSync(path.dirname(resolved), { recursive: true })
+      fd = open()
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new HelperError(`${display} changed while the ${noun} was pending; read it again and retry`, "ECHANGED")
+    }
+    throw error
+  }
+  try {
+    writeFd(fd, text)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function write(params: Params): PlanResult {
+  const { resolved, display } = resolvePath(params)
+  const content = str(params, "content")
+  checkSize(display, Buffer.byteLength(content))
+  return changeFiles(params, "write", (read) => {
+    const before = read(resolved, display, true)
+    const file: PlanFile = {
+      resolvedPath: resolved,
+      relativePath: display,
+      status: before === undefined ? "added" : "modified",
+      ...unifiedDiff(display, before ?? "", content),
+    }
+    return { files: [file], paths: [resolved], changes: [{ resolved, after: content }] }
+  })
+}
+
+function patch(params: Params): PlanResult {
+  const patchText = str(params, "patchText")
+  return changeFiles(params, "patch", (read) => {
+    const planned: Planned = { files: [], paths: [], changes: [] }
+    const target = (input: string) => {
+      const { resolved, display } = resolveTarget(params, input)
+      if (planned.paths.includes(resolved)) throw new PatchError(`${display} is touched more than once`)
+      planned.paths.push(resolved)
+      return { resolved, display }
+    }
+    try {
+      for (const hunk of parsePatch(patchText)) {
+        const { resolved, display } = target(hunk.path)
+        if (hunk.type === "add") {
+          const before = read(resolved, display, true) ?? ""
+          planned.files.push({ resolvedPath: resolved, relativePath: display, status: "added", ...unifiedDiff(display, before, hunk.content) })
+          planned.changes.push({ resolved, after: hunk.content })
+          continue
+        }
+        const move = hunk.type === "update" ? hunk.moveTo : undefined
+        const before = read(resolved, display, hunk.type === "update")
+        if (before === undefined) throw new PatchError(`Failed to read file to ${hunk.type}: ${display}`)
+        if (hunk.type === "delete") {
+          planned.files.push({ resolvedPath: resolved, relativePath: display, status: "deleted", ...unifiedDiff(display, before, "") })
+          planned.changes.push({ resolved })
+          continue
+        }
+        const after = applyChunks(before, hunk.chunks, display)
+        const dest = move === undefined ? { resolved, display } : target(move)
+        // A move writes the source in place, then renames it over the destination, whose content is what gets replaced.
+        const replaced = move === undefined ? before : (read(dest.resolved, dest.display, false) ?? before)
+        planned.files.push({ resolvedPath: dest.resolved, relativePath: dest.display, status: "modified", ...unifiedDiff(dest.display, replaced, after) })
+        planned.changes.push({ resolved, after, ...(move !== undefined ? { moveTo: dest.resolved } : {}) })
+      }
+    } catch (error) {
+      if (error instanceof PatchError) throw new HelperError(`patch verification failed: ${error.message}`, "EINVAL")
+      throw error
+    }
+    return planned
+  })
+}
+
+function handle(method: string, params: Params): PingResult | ReadResult | EditResult | PlanResult {
   switch (method) {
     case "ping":
       return { pid: process.pid, cwd: process.cwd(), runtime: process.versions.bun ? "bun" : "node" }
@@ -312,6 +494,10 @@ function handle(method: string, params: Params): PingResult | ReadResult | EditR
       return read(params)
     case "edit":
       return edit(params)
+    case "write":
+      return write(params)
+    case "patch":
+      return patch(params)
     default:
       throw new HelperError(`unknown method ${method}`, "EINVAL")
   }
@@ -319,7 +505,7 @@ function handle(method: string, params: Params): PingResult | ReadResult | EditR
 
 function describe(method: string, params: Params, error: unknown): { message: string; code?: string } {
   const err = error as NodeJS.ErrnoException
-  const target = typeof params.path === "string" ? params.path : method
+  const target = typeof params.path === "string" ? params.path : (err.path ?? method)
   switch (err.code) {
     case "EACCES":
     case "EPERM":

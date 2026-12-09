@@ -2,8 +2,9 @@ import os from "node:os"
 import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { Error as ToolError } from "@opencode/plugin/promise/tool"
+import { parsePatch, PatchError } from "./patch.ts"
 import { HelperClient, HelperError } from "./helper-client.ts"
-import type { EditResult, ReadResult } from "./types.ts"
+import type { EditResult, PlanResult, ReadResult } from "./types.ts"
 import { CorralError, displayPath, isSecretEnvName, packageRoot, type SandboxOptions } from "./sandbox.ts"
 
 const corralShell = path.join(packageRoot, "bin/corral-shell")
@@ -40,11 +41,13 @@ export default Plugin.define({
     const source = (context: ToolContext) => ({ type: "tool" as const, messageID: context.messageID, id: context.id })
 
     // Same check as OpenCode's built-in tools make for targets outside the project, before touching anything.
-    const assertExternalIfNeeded = async (input: string, context: ToolContext) => {
+    const assertExternalIfNeeded = async (input: string, context: ToolContext, asked = new Set<string>()) => {
       const resolved = resolve(input)
       const rel = path.relative(root, resolved)
       if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) return
       const pattern = path.join(path.dirname(resolved), "*")
+      if (asked.has(pattern)) return
+      asked.add(pattern)
       await ctx.permission.assert({
         sessionID: context.sessionID,
         agent: context.agent,
@@ -63,6 +66,15 @@ export default Plugin.define({
       if (options.nonoBin) event.env.CORRAL_NONO_BIN = options.nonoBin
       event.shell = corralShell
     })
+
+    const editFiles = (plan: PlanResult) =>
+      plan.files.map((file) => ({
+        file: file.relativePath,
+        patch: file.patch,
+        status: file.status,
+        additions: file.additions,
+        deletions: file.deletions,
+      }))
 
     const transform = await ctx.tool.transform((editor) => {
       editor.update("read", (tool) => {
@@ -141,10 +153,69 @@ export default Plugin.define({
           }
         }
       })
+
+      editor.update("write", (tool) => {
+        tool.execute = async (input: any, context) => {
+          const params = { path: input.path, content: input.content }
+          await assertExternalIfNeeded(String(input.path), context)
+          const plan = await call<PlanResult>("write", { ...params, dryRun: true }, context.signal)
+          const [file] = plan.files
+          await ctx.permission.assert({
+            sessionID: context.sessionID,
+            agent: context.agent,
+            source: source(context),
+            action: "edit",
+            resources: [file!.relativePath],
+            save: [file!.relativePath],
+            metadata: { files: editFiles(plan) },
+          })
+          await call<PlanResult>("write", { ...params, dryRun: false, expectedHashes: plan.hashes }, context.signal)
+          return { output: `${file!.status === "added" ? "Created" : "Wrote"} file successfully: ${file!.relativePath}` }
+        }
+      })
+
+      editor.update("patch", (tool) => {
+        tool.execute = async (input: any, context) => {
+          const params = { patchText: input.patchText }
+          let hunks
+          try {
+            hunks = parsePatch(String(input.patchText))
+          } catch (error) {
+            if (error instanceof PatchError) throw new ToolError({ message: `patch verification failed: ${error.message}` })
+            throw error
+          }
+          // Before the helper reads anything, so a patch cannot probe files outside the project unasked.
+          const asked = new Set<string>()
+          for (const hunk of hunks) {
+            for (const target of [hunk.path, hunk.type === "update" ? hunk.moveTo : undefined]) {
+              if (target !== undefined) await assertExternalIfNeeded(target, context, asked)
+            }
+          }
+          const plan = await call<PlanResult>("patch", { ...params, dryRun: true }, context.signal)
+          const files = editFiles(plan)
+          const resources = plan.paths.map(display)
+          await ctx.permission.assert({
+            sessionID: context.sessionID,
+            agent: context.agent,
+            source: source(context),
+            action: "edit",
+            resources,
+            save: resources,
+            metadata: { filepath: resources.join(", "), diff: files.map((file) => file.patch).join("\n"), files },
+          })
+          await call<PlanResult>("patch", { ...params, dryRun: false, expectedHashes: plan.hashes }, context.signal)
+          const flag = { added: "A", modified: "M", deleted: "D" }
+          return {
+            output: {},
+            content: `Success. Updated the following files:\n${plan.files.map((file) => `${flag[file.status]} ${file.relativePath}`).join("\n")}`,
+            metadata: { files },
+          }
+        }
+      })
     })
 
     const tools = new Set((await ctx.tool.list()).map((tool) => tool.id))
-    for (const name of ["read", "edit"]) {
+    for (const name of ["read", "edit", "write", "patch"]) {
       if (!tools.has(name)) console.error(`corral: built-in tool "${name}" not found; it cannot be sandboxed`)
     }
 

@@ -34,6 +34,12 @@ afterAll(async () => {
 
 const edit = (params: Record<string, unknown>) => helper.call<any>("edit", { root, ...params })
 const read = (params: Record<string, unknown>) => helper.call<any>("read", { root, ...params })
+const write = (params: Record<string, unknown>) => helper.call<any>("write", { root, ...params })
+const patch = (params: Record<string, unknown>) => helper.call<any>("patch", { root, ...params })
+const wrap = (...lines: string[]) => ["*** Begin Patch", ...lines, "*** End Patch"].join("\n")
+/** Plans, then commits with the plan's hashes. */
+const writeNow = async (params: Record<string, unknown>) => write({ ...params, dryRun: false, expectedHashes: (await write({ ...params, dryRun: true })).hashes })
+const patchNow = async (patchText: string) => patch({ patchText, dryRun: false, expectedHashes: (await patch({ patchText, dryRun: true })).hashes })
 
 describe("helper inside nono", () => {
   test("ping runs inside the sandbox in the project directory", async () => {
@@ -180,6 +186,214 @@ describe("helper inside nono", () => {
       await expect(edit({ path: target, oldString: "top", newString: "TOP" })).rejects.toThrow(/Sandbox denied/)
       await expect(edit({ path: "escape-link", oldString: "top", newString: "TOP" })).rejects.toThrow(/Sandbox denied/)
       expect(fs.readFileSync(target, "utf8")).toBe("top secret\n")
+    })
+  })
+
+  describe("write", () => {
+    test("dry run plans without writing, then commit creates the file and its parent directories", async () => {
+      const plan = await write({ path: "new/deep/n.txt", content: "hi\n", dryRun: true })
+      expect(plan.files).toMatchObject([{ relativePath: "new/deep/n.txt", status: "added", additions: 1, deletions: 0 }])
+      expect(plan.hashes).toEqual({ [file("new/deep/n.txt")]: "absent" })
+      expect(fs.existsSync(file("new"))).toBe(false)
+
+      await write({ path: "new/deep/n.txt", content: "hi\n", dryRun: false, expectedHashes: plan.hashes })
+      expect(fs.readFileSync(file("new/deep/n.txt"), "utf8")).toBe("hi\n")
+    })
+
+    test("overwriting keeps the inode and mode", async () => {
+      fs.writeFileSync(file("w.sh"), "old\n", { mode: 0o755 })
+      const inode = fs.statSync(file("w.sh")).ino
+      const plan = await write({ path: "w.sh", content: "new\n", dryRun: true })
+      expect(plan.files[0]).toMatchObject({ status: "modified", additions: 1, deletions: 1 })
+      await writeNow({ path: "w.sh", content: "new\n" })
+      expect(fs.readFileSync(file("w.sh"), "utf8")).toBe("new\n")
+      expect(fs.statSync(file("w.sh")).ino).toBe(inode)
+      expect(fs.statSync(file("w.sh")).mode & 0o777).toBe(0o755)
+    })
+
+    test("a shorter overwrite truncates", async () => {
+      fs.writeFileSync(file("t.txt"), "long long long\n")
+      await writeNow({ path: "t.txt", content: "s\n" })
+      expect(fs.readFileSync(file("t.txt"), "utf8")).toBe("s\n")
+    })
+
+    test("a file that changed or appeared after planning is not overwritten", async () => {
+      fs.writeFileSync(file("wrace.txt"), "one\n")
+      const plan = await write({ path: "wrace.txt", content: "two\n", dryRun: true })
+      fs.writeFileSync(file("wrace.txt"), "one changed\n")
+      await expect(write({ path: "wrace.txt", content: "two\n", expectedHashes: plan.hashes })).rejects.toThrow(/changed while the write was pending/)
+      expect(fs.readFileSync(file("wrace.txt"), "utf8")).toBe("one changed\n")
+
+      const absent = await write({ path: "wnew.txt", content: "mine\n", dryRun: true })
+      fs.writeFileSync(file("wnew.txt"), "theirs\n")
+      await expect(write({ path: "wnew.txt", content: "mine\n", expectedHashes: absent.hashes })).rejects.toThrow(/changed while the write was pending/)
+      expect(fs.readFileSync(file("wnew.txt"), "utf8")).toBe("theirs\n")
+    })
+
+    test("protected paths, symlinks out and paths outside the project are denied by the kernel", async () => {
+      for (const rel of [".git/hooks/pre-commit", ".git/config", ".opencode/new.ts", "opencode.json", ".envrc"]) {
+        await expect(writeNow({ path: rel, content: "evil\n" }), rel).rejects.toThrow(/Sandbox denied/)
+      }
+      expect(fs.readFileSync(file(".envrc"), "utf8")).not.toBe("evil\n")
+      await expect(writeNow({ path: path.join(outside, "new.txt"), content: "x" })).rejects.toThrow(/Sandbox denied/)
+      await expect(writeNow({ path: path.join(outside, "secret.txt"), content: "x" })).rejects.toThrow(/Sandbox denied/)
+      await expect(writeNow({ path: "escape-link", content: "x" })).rejects.toThrow(/Sandbox denied/)
+      expect(fs.existsSync(path.join(outside, "new.txt"))).toBe(false)
+      expect(fs.readFileSync(path.join(outside, "secret.txt"), "utf8")).toBe("top secret\n")
+    })
+
+    test("special files, directories and invalid UTF-8 are refused", async () => {
+      sh(root, "mkfifo wpipe")
+      await expect(write({ path: "wpipe", content: "x", dryRun: true })).rejects.toThrow(/special file/)
+      await expect(write({ path: "dir", content: "x", dryRun: true })).rejects.toThrow(/special file/)
+      fs.writeFileSync(file("wlatin.txt"), Buffer.from([0x61, 0xff, 0x0a]))
+      await expect(write({ path: "wlatin.txt", content: "x", dryRun: true })).rejects.toThrow(/not valid UTF-8/)
+      await expect(write({ path: "wbig.txt", content: "a".repeat(10 * 1024 * 1024 + 1), dryRun: true })).rejects.toThrow(/too large/)
+    })
+  })
+
+  describe("patch", () => {
+    test("a multi-file patch plans, then adds, updates, moves and deletes", async () => {
+      fs.writeFileSync(file("pa.txt"), "a\nb\nc\n")
+      fs.writeFileSync(file("pdel.txt"), "bye\n")
+      fs.writeFileSync(file("pmv.txt"), "m1\nm2\n")
+      const text = wrap(
+        "*** Add File: pnew/added.txt",
+        "+added",
+        "*** Update File: pa.txt",
+        "@@",
+        " a",
+        "-b",
+        "+B",
+        "*** Delete File: pdel.txt",
+        "*** Update File: pmv.txt",
+        "*** Move to: pmoved.txt",
+        "-m2",
+        "+M2",
+      )
+      const plan = await patch({ patchText: text, dryRun: true })
+      expect(plan.paths).toEqual(["pnew/added.txt", "pa.txt", "pdel.txt", "pmv.txt", "pmoved.txt"].map(file))
+      expect(plan.files.map((f: any) => [f.relativePath, f.status, f.additions, f.deletions])).toEqual([
+        ["pnew/added.txt", "added", 1, 0],
+        ["pa.txt", "modified", 1, 1],
+        ["pdel.txt", "deleted", 0, 1],
+        ["pmoved.txt", "modified", 1, 1],
+      ])
+      expect(fs.existsSync(file("pnew"))).toBe(false)
+      expect(fs.existsSync(file("pmoved.txt"))).toBe(false)
+
+      await patch({ patchText: text, dryRun: false, expectedHashes: plan.hashes })
+      expect(fs.readFileSync(file("pnew/added.txt"), "utf8")).toBe("added\n")
+      expect(fs.readFileSync(file("pa.txt"), "utf8")).toBe("a\nB\nc\n")
+      expect(fs.existsSync(file("pdel.txt"))).toBe(false)
+      expect(fs.existsSync(file("pmv.txt"))).toBe(false)
+      expect(fs.readFileSync(file("pmoved.txt"), "utf8")).toBe("m1\nM2\n")
+    })
+
+    test("updating keeps the inode and mode, and Add File overwrites an existing file", async () => {
+      fs.writeFileSync(file("pexec.sh"), "echo a\n", { mode: 0o755 })
+      const inode = fs.statSync(file("pexec.sh")).ino
+      fs.writeFileSync(file("padd.txt"), "old\n")
+      await patchNow(wrap("*** Update File: pexec.sh", "-echo a", "+echo b", "*** Add File: padd.txt", "+fresh"))
+      expect(fs.readFileSync(file("pexec.sh"), "utf8")).toBe("echo b\n")
+      expect(fs.statSync(file("pexec.sh")).ino).toBe(inode)
+      expect(fs.statSync(file("pexec.sh")).mode & 0o777).toBe(0o755)
+      expect(fs.readFileSync(file("padd.txt"), "utf8")).toBe("fresh\n")
+    })
+
+    test("a move keeps the inode and mode, handles a case-only rename and replaces an existing destination", async () => {
+      fs.writeFileSync(file("move.txt"), "one\n", { mode: 0o755 })
+      const inode = fs.statSync(file("move.txt")).ino
+      await patchNow(wrap("*** Update File: move.txt", "*** Move to: MOVE.txt", "-one", "+two"))
+      expect(fs.readdirSync(root)).toContain("MOVE.txt")
+      expect(fs.readdirSync(root)).not.toContain("move.txt")
+      expect(fs.readFileSync(file("MOVE.txt"), "utf8")).toBe("two\n")
+      expect(fs.statSync(file("MOVE.txt")).ino).toBe(inode)
+      expect(fs.statSync(file("MOVE.txt")).mode & 0o777).toBe(0o755)
+
+      fs.writeFileSync(file("mvsrc.txt"), "new\n")
+      fs.writeFileSync(file("mvdst.txt"), "old destination\n")
+      const text = wrap("*** Update File: mvsrc.txt", "*** Move to: mvdst.txt", "+more")
+      const plan = await patch({ patchText: text, dryRun: true })
+      expect(plan.files).toMatchObject([{ relativePath: "mvdst.txt", status: "modified" }])
+      expect(plan.files[0].patch).toContain("-old destination\n")
+      expect(plan.hashes[file("mvdst.txt")]).not.toBe("absent")
+      await patch({ patchText: text, dryRun: false, expectedHashes: plan.hashes })
+      expect(fs.existsSync(file("mvsrc.txt"))).toBe(false)
+      expect(fs.readFileSync(file("mvdst.txt"), "utf8")).toBe("new\nmore\n")
+    })
+
+    test("a move destination that changed after planning is not replaced", async () => {
+      fs.writeFileSync(file("mvs2.txt"), "s\n")
+      const text = wrap("*** Update File: mvs2.txt", "*** Move to: mvd2.txt", "+x")
+      const plan = await patch({ patchText: text, dryRun: true })
+      expect(plan.hashes[file("mvd2.txt")]).toBe("absent")
+      fs.writeFileSync(file("mvd2.txt"), "appeared\n")
+      await expect(patch({ patchText: text, expectedHashes: plan.hashes })).rejects.toThrow(/mvd2.txt changed while the patch was pending/)
+      expect(fs.readFileSync(file("mvd2.txt"), "utf8")).toBe("appeared\n")
+      expect(fs.readFileSync(file("mvs2.txt"), "utf8")).toBe("s\n")
+    })
+
+    test("a UTF-8 BOM survives patch, write and edit", async () => {
+      const bom = Buffer.from([0xef, 0xbb, 0xbf])
+      fs.writeFileSync(file("bom.txt"), Buffer.concat([bom, Buffer.from("a\nb\n")]))
+      await patchNow(wrap("*** Update File: bom.txt", "-a", "+A"))
+      expect(fs.readFileSync(file("bom.txt")).subarray(0, 3)).toEqual(bom)
+      expect(fs.readFileSync(file("bom.txt"), "utf8")).toBe("\uFEFFA\nb\n")
+      await edit({ path: "bom.txt", oldString: "b", newString: "B" })
+      expect(fs.readFileSync(file("bom.txt")).subarray(0, 3)).toEqual(bom)
+      expect(fs.readFileSync(file("bom.txt"), "utf8")).toBe("\uFEFFA\nB\n")
+    })
+
+    test("a file with several hard links is not modified, deleted or moved", async () => {
+      fs.writeFileSync(path.join(outside, "linked.txt"), "shared\n")
+      fs.linkSync(path.join(outside, "linked.txt"), file("linked.txt"))
+      await expect(writeNow({ path: "linked.txt", content: "x\n" })).rejects.toThrow(/multiple hard links/)
+      await expect(patchNow(wrap("*** Update File: linked.txt", "-shared", "+x"))).rejects.toThrow(/multiple hard links/)
+      await expect(patchNow(wrap("*** Delete File: linked.txt"))).rejects.toThrow(/multiple hard links/)
+      await expect(patchNow(wrap("*** Update File: linked.txt", "*** Move to: moved-link.txt"))).rejects.toThrow(/multiple hard links/)
+      await expect(edit({ path: "linked.txt", oldString: "shared", newString: "x" })).rejects.toThrow(/multiple hard links/)
+      expect(fs.readFileSync(path.join(outside, "linked.txt"), "utf8")).toBe("shared\n")
+      expect(fs.readFileSync(file("linked.txt"), "utf8")).toBe("shared\n")
+      expect(fs.existsSync(file("moved-link.txt"))).toBe(false)
+    })
+
+    test("one stale hash fails the whole patch and writes nothing", async () => {
+      fs.writeFileSync(file("ps1.txt"), "one\n")
+      fs.writeFileSync(file("ps2.txt"), "two\n")
+      const text = wrap("*** Update File: ps1.txt", "-one", "+ONE", "*** Update File: ps2.txt", "-two", "+TWO", "*** Add File: ps3.txt", "+three")
+      const plan = await patch({ patchText: text, dryRun: true })
+      fs.writeFileSync(file("ps2.txt"), "two changed\n")
+      await expect(patch({ patchText: text, expectedHashes: plan.hashes })).rejects.toThrow(/ps2.txt changed while the patch was pending/)
+      expect(fs.readFileSync(file("ps1.txt"), "utf8")).toBe("one\n")
+      expect(fs.readFileSync(file("ps2.txt"), "utf8")).toBe("two changed\n")
+      expect(fs.existsSync(file("ps3.txt"))).toBe(false)
+    })
+
+    test("verification errors surface before anything is written", async () => {
+      fs.writeFileSync(file("pv.txt"), "x\n")
+      await expect(patch({ patchText: wrap("*** Add File: pv-new.txt", "+a", "*** Update File: pv.txt", "-nomatch", "+y"), dryRun: true })).rejects.toThrow(
+        "patch verification failed: Failed to find expected lines in pv.txt:\nnomatch",
+      )
+      await expect(patch({ patchText: "oops", dryRun: true })).rejects.toThrow("patch verification failed: The first line of the patch must be '*** Begin Patch'")
+      await expect(patch({ patchText: wrap("*** Delete File: missing.txt"), dryRun: true })).rejects.toThrow(/patch verification failed/)
+      await expect(patch({ patchText: wrap("*** Delete File: pv.txt", "*** Add File: pv.txt", "+x"), dryRun: true })).rejects.toThrow(/touched more than once/)
+      expect(fs.existsSync(file("pv-new.txt"))).toBe(false)
+    })
+
+    test("protected paths and paths outside the project are denied by the kernel", async () => {
+      fs.writeFileSync(file("pok.txt"), "ok\n")
+      const denied = [
+        wrap("*** Update File: pok.txt", "-ok", "+changed", "*** Add File: .envrc", "+evil"),
+        wrap("*** Add File: .git/hooks/pre-commit", "+evil"),
+        wrap("*** Add File: " + path.join(outside, "new.txt"), "+evil"),
+        wrap("*** Delete File: " + path.join(outside, "secret.txt")),
+      ]
+      for (const text of denied) await expect(patchNow(text)).rejects.toThrow(/Sandbox denied/)
+      expect(fs.readFileSync(file("pok.txt"), "utf8")).toBe("ok\n")
+      expect(fs.readFileSync(file(".envrc"), "utf8")).not.toBe("evil\n")
+      expect(fs.existsSync(path.join(outside, "new.txt"))).toBe(false)
+      expect(fs.readFileSync(path.join(outside, "secret.txt"), "utf8")).toBe("top secret\n")
     })
   })
 

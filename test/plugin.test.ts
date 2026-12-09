@@ -8,7 +8,7 @@ const root = tempProject("corral-plugin-")
 const file = (name: string) => path.join(root, name)
 
 type Tool = { execute: (input: any, context: any) => Promise<any> }
-const tools: Record<string, Tool> = { read: { execute: async () => "builtin" }, edit: { execute: async () => "builtin" } }
+const tools: Record<string, Tool> = Object.fromEntries(["read", "edit", "write", "patch"].map((id) => [id, { execute: async () => "builtin" }]))
 const asserts: any[] = []
 let shellHook: (event: any) => void
 let rejectPermission: Error | undefined
@@ -20,11 +20,11 @@ const ctx: any = {
   shell: { hook: async (_name: string, callback: any) => ((shellHook = callback), { dispose: async () => {} }) },
   tool: {
     transform: async (callback: any) => (callback({ update: (id: string, fn: any) => tools[id] && fn(tools[id]) }), { dispose: async () => {} }),
-    list: async () => [{ id: "read" }, { id: "edit" }],
+    list: async () => Object.keys(tools).map((id) => ({ id })),
   },
   permission: {
     assert: async (input: any) => {
-      asserts.push({ ...input, contentAtAssert: fs.readFileSync(file("hello.txt"), "utf8") })
+      asserts.push({ ...input, contentAtAssert: fs.readFileSync(file("hello.txt"), "utf8"), existsAtAssert: fs.existsSync(file("new")) })
       if (rejectPermission) throw rejectPermission
     },
   },
@@ -161,6 +161,160 @@ describe("edit", () => {
     await expect(tools.edit!.execute({ path: "hello.txt", oldString: "zzz", newString: "y" }, context)).rejects.toThrow(/not found/)
     expect(asserts).toHaveLength(0)
     await expect(tools.edit!.execute({ path: ".envrc", oldString: "", newString: "x" }, context)).rejects.toThrow(/Sandbox denied edit/)
+    expect(fs.readFileSync(file(".envrc"), "utf8")).toBe("")
+  })
+})
+
+describe("write", () => {
+  test("creates a file with parent directories after asking permission with the diff", async () => {
+    asserts.length = 0
+    const result = await tools.write!.execute({ path: "new/n.txt", content: "hi\n" }, context)
+    expect(asserts).toHaveLength(1)
+    expect(asserts[0].existsAtAssert).toBe(false)
+    expect(asserts[0]).toMatchObject({ action: "edit", resources: ["new/n.txt"], save: ["new/n.txt"], sessionID: "ses_1", agent: "build" })
+    const [diff] = asserts[0].metadata.files
+    expect(diff).toMatchObject({ file: "new/n.txt", status: "added", additions: 1, deletions: 0 })
+    expect(diff.patch).toContain("+hi\n")
+    expect(asserts[0].metadata.files).toHaveLength(1)
+    expect(fs.readFileSync(file("new/n.txt"), "utf8")).toBe("hi\n")
+    expect(result).toEqual({ output: "Created file successfully: new/n.txt" })
+  })
+
+  test("overwriting an existing file is reported as modified", async () => {
+    asserts.length = 0
+    const result = await tools.write!.execute({ path: "new/n.txt", content: "bye\n" }, context)
+    expect(asserts[0].metadata.files[0]).toMatchObject({ file: "new/n.txt", status: "modified", additions: 1, deletions: 1 })
+    expect(result).toEqual({ output: "Wrote file successfully: new/n.txt" })
+    expect(fs.readFileSync(file("new/n.txt"), "utf8")).toBe("bye\n")
+  })
+
+  test("a rejected permission writes nothing", async () => {
+    rejectPermission = new Error("user said no")
+    try {
+      await expect(tools.write!.execute({ path: "rejected/r.txt", content: "x" }, context)).rejects.toThrow("user said no")
+    } finally {
+      rejectPermission = undefined
+    }
+    expect(fs.existsSync(file("rejected"))).toBe(false)
+  })
+
+  test("external targets ask external_directory first, then the sandbox refuses the write", async () => {
+    asserts.length = 0
+    await expect(tools.write!.execute({ path: "/etc/corral-test", content: "x" }, context)).rejects.toThrow(/Sandbox denied/)
+    expect(asserts.map((a) => a.action)).toEqual(["external_directory", "edit"])
+    expect(asserts[0]).toMatchObject({ resources: ["/etc/*"], save: ["/etc/*"] })
+  })
+
+  test("protected paths are denied by the sandbox", async () => {
+    await expect(tools.write!.execute({ path: ".envrc", content: "x" }, context)).rejects.toThrow(/Sandbox denied/)
+    expect(fs.readFileSync(file(".envrc"), "utf8")).toBe("")
+  })
+})
+
+describe("patch", () => {
+  const wrap = (...lines: string[]) => ["*** Begin Patch", ...lines, "*** End Patch"].join("\n")
+
+  test("one edit permission for the whole patch, then every file is written", async () => {
+    fs.writeFileSync(file("a.txt"), "a1\na2\n")
+    fs.writeFileSync(file("del.txt"), "bye\n")
+    fs.writeFileSync(file("mv.txt"), "m\n")
+    asserts.length = 0
+    const result = await tools.patch!.execute(
+      {
+        patchText: wrap(
+          "*** Add File: added.txt",
+          "+x",
+          "*** Update File: a.txt",
+          "-a1",
+          "+A1",
+          "*** Delete File: del.txt",
+          "*** Update File: mv.txt",
+          "*** Move to: moved.txt",
+          "+n",
+        ),
+      },
+      context,
+    )
+    expect(asserts).toHaveLength(1)
+    const resources = ["added.txt", "a.txt", "del.txt", "mv.txt", "moved.txt"]
+    expect(asserts[0]).toMatchObject({ action: "edit", resources, save: resources })
+    const { files, filepath, diff } = asserts[0].metadata
+    expect(filepath).toBe(resources.join(", "))
+    expect(diff).toBe(files.map((f: any) => f.patch).join("\n"))
+    expect(files.map((f: any) => [f.file, f.status, f.additions, f.deletions])).toEqual([
+      ["added.txt", "added", 1, 0],
+      ["a.txt", "modified", 1, 1],
+      ["del.txt", "deleted", 0, 1],
+      ["moved.txt", "modified", 1, 0],
+    ])
+    expect(result).toEqual({
+      output: {},
+      content: "Success. Updated the following files:\nA added.txt\nM a.txt\nD del.txt\nM moved.txt",
+      metadata: { files },
+    })
+    expect(fs.readFileSync(file("added.txt"), "utf8")).toBe("x\n")
+    expect(fs.readFileSync(file("a.txt"), "utf8")).toBe("A1\na2\n")
+    expect(fs.existsSync(file("del.txt"))).toBe(false)
+    expect(fs.existsSync(file("mv.txt"))).toBe(false)
+    expect(fs.readFileSync(file("moved.txt"), "utf8")).toBe("m\nn\n")
+  })
+
+  test("verification errors are tool errors before any permission prompt", async () => {
+    asserts.length = 0
+    await expect(tools.patch!.execute({ patchText: wrap("*** Update File: a.txt", "-nomatch", "+x") }, context)).rejects.toThrow(
+      "patch verification failed: Failed to find expected lines in a.txt:\nnomatch",
+    )
+    await expect(tools.patch!.execute({ patchText: "bad" }, context)).rejects.toMatchObject({ _tag: "Tool.Error" })
+    expect(asserts).toHaveLength(0)
+  })
+
+  test("a rejected permission leaves files untouched", async () => {
+    rejectPermission = new Error("user said no")
+    try {
+      await expect(
+        tools.patch!.execute({ patchText: wrap("*** Update File: a.txt", "-a2", "+A2", "*** Add File: rejected.txt", "+x") }, context),
+      ).rejects.toThrow("user said no")
+    } finally {
+      rejectPermission = undefined
+    }
+    expect(fs.readFileSync(file("a.txt"), "utf8")).toBe("A1\na2\n")
+    expect(fs.existsSync(file("rejected.txt"))).toBe(false)
+  })
+
+  test("external directories are asked once per directory, before the edit permission", async () => {
+    asserts.length = 0
+    await expect(
+      tools.patch!.execute({ patchText: wrap("*** Add File: /etc/c1", "+x", "*** Add File: /etc/c2", "+x", "*** Add File: /var/c3", "+x") }, context),
+    ).rejects.toThrow(/Sandbox denied/)
+    expect(asserts.map((a) => [a.action, a.resources])).toEqual([
+      ["external_directory", ["/etc/*"]],
+      ["external_directory", ["/var/*"]],
+      ["edit", ["/etc/c1", "/etc/c2", "/var/c3"]],
+    ])
+
+    rejectPermission = new Error("external denied")
+    try {
+      asserts.length = 0
+      await expect(tools.patch!.execute({ patchText: wrap("*** Delete File: /etc/hosts") }, context)).rejects.toThrow("external denied")
+      expect(asserts.map((a) => a.action)).toEqual(["external_directory"])
+    } finally {
+      rejectPermission = undefined
+    }
+
+    rejectPermission = new Error("external denied")
+    try {
+      asserts.length = 0
+      await expect(tools.patch!.execute({ patchText: wrap("*** Update File: /etc/hosts", "-corral-nomatch", "+x") }, context)).rejects.toThrow(
+        "external denied",
+      )
+      expect(asserts.map((a) => a.action)).toEqual(["external_directory"])
+    } finally {
+      rejectPermission = undefined
+    }
+  })
+
+  test("protected paths are denied by the sandbox", async () => {
+    await expect(tools.patch!.execute({ patchText: wrap("*** Add File: .envrc", "+x") }, context)).rejects.toThrow(/Sandbox denied/)
     expect(fs.readFileSync(file(".envrc"), "utf8")).toBe("")
   })
 })
