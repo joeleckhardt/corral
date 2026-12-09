@@ -261,6 +261,7 @@ export function buildNonoCommand(input: {
   root: string
   command: string
   args?: string[]
+  readFiles?: string[]
   options?: SandboxOptions
 }): NonoCommand {
   const options = input.options ?? {}
@@ -279,6 +280,7 @@ export function buildNonoCommand(input: {
       "--no-diagnostics",
       "--profile",
       profilePath,
+      ...(input.readFiles ?? []).flatMap((file) => ["--read-file", file]),
       "--allow",
       root,
       ...(gitCommonDir ? ["--allow", gitCommonDir] : []),

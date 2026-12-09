@@ -60,6 +60,8 @@ export class HelperClient {
         root: this.root,
         command: runtime.command,
         args: runtime.args,
+        // OpenCode Desktop's bundled CLI lives under ~/Library/Application Support, which is not readable by default.
+        readFiles: [runtime.command],
         options: this.options,
       })
       // Secrets stay out of the helper; BUN_BE_BUN is the one thing the runtime needs.
