@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
@@ -202,10 +203,157 @@ export function buildSeatbeltRules(root: string, gitCommonDir?: string | null, p
   return rules
 }
 
+export interface OnePasswordSigning {
+  executable: string
+  socket: string
+  readFiles: string[]
+}
+
+const DEFAULT_OP_AGENT_SOCKETS = [
+  "Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+  ".1password/agent.sock",
+]
+
+function expandHome(input: string, home = os.homedir()): string {
+  if (input === "~") return home
+  if (input.startsWith("~/")) return path.join(home, input.slice(2))
+  return input
+}
+
+/** Reads a git config value from the user's global config only (never the untrusted workspace). */
+function readGlobalGitConfig(key: string): string | undefined {
+  const result = spawnSync("git", ["config", "--global", "--includes", "--get", key], {
+    cwd: packageRoot,
+    encoding: "utf8",
+    timeout: 2000,
+    env: {
+      PATH: process.env.PATH,
+      HOME: os.homedir(),
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    },
+  })
+  if (result.status !== 0) return undefined
+  const value = result.stdout.trim()
+  return value || undefined
+}
+
+function isRegularExecutable(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK)
+    return fs.statSync(file).isFile()
+  } catch {
+    return false
+  }
+}
+
+function isUnixSocket(file: string): boolean {
+  try {
+    return fs.statSync(file).isSocket()
+  } catch {
+    return false
+  }
+}
+
+function existingReadPaths(candidate: string | undefined, home = os.homedir()): string[] {
+  if (!candidate) return []
+  const expanded = expandHome(candidate, home)
+  if (!path.isAbsolute(expanded) || UNSAFE_PATH.test(expanded)) return []
+  const real = realpathIfExists(expanded)
+  if (!real || UNSAFE_PATH.test(real)) return []
+  try {
+    if (!fs.statSync(real).isFile()) return []
+  } catch {
+    return []
+  }
+  return real === expanded ? [real] : [expanded, real]
+}
+
+/**
+ * Detects a working 1Password SSH commit-signing setup from the user's global git config
+ * (ignoring any repo-local config). Returns `undefined` if 1Password signing isn't configured
+ * or its binary/socket is unavailable.
+ */
+export function detectOnePasswordSigning(input?: {
+  program?: string
+  allowedSignersFile?: string
+  signingKey?: string
+  sockets?: string[]
+  home?: string
+}): OnePasswordSigning | undefined {
+  const home = input?.home ?? os.homedir()
+  const programRaw = input ? input.program : readGlobalGitConfig("gpg.ssh.program")
+  if (!programRaw) return undefined
+  const expanded = expandHome(programRaw, home)
+  const resolved = path.isAbsolute(expanded) ? expanded : which(expanded)
+  if (!resolved || path.basename(resolved) !== "op-ssh-sign") return undefined
+  const executable = realpathIfExists(resolved) ?? resolved
+  if (UNSAFE_PATH.test(executable) || !isRegularExecutable(executable)) return undefined
+
+  const socketCandidates = input?.sockets ?? DEFAULT_OP_AGENT_SOCKETS.map((rel) => path.join(home, rel))
+  const foundSocket = socketCandidates.find((candidate) => !UNSAFE_PATH.test(candidate) && isUnixSocket(candidate))
+  if (!foundSocket) return undefined
+  // Resolve the parent directory (realpath on a socket itself throws EOPNOTSUPP on macOS/Bun)
+  // while keeping symlinked socket paths like `~/.1password/agent.sock` pointing at their target.
+  const dirReal = realpathIfExists(path.dirname(foundSocket))
+  let socket = dirReal ? path.join(dirReal, path.basename(foundSocket)) : foundSocket
+  try {
+    if (fs.lstatSync(socket).isSymbolicLink()) {
+      const target = path.resolve(path.dirname(socket), fs.readlinkSync(socket))
+      const targetDir = realpathIfExists(path.dirname(target))
+      socket = targetDir ? path.join(targetDir, path.basename(target)) : target
+    }
+  } catch {}
+  if (UNSAFE_PATH.test(socket) || !isUnixSocket(socket)) return undefined
+
+  const allowedSigners = input ? input.allowedSignersFile : readGlobalGitConfig("gpg.ssh.allowedsignersfile")
+  const signingKey = input ? input.signingKey : readGlobalGitConfig("user.signingkey")
+  const keyFile = signingKey && !signingKey.startsWith("key::") && !signingKey.startsWith("ssh-") && !signingKey.startsWith("sk-") ? signingKey : undefined
+  const readFiles = [...new Set([...existingReadPaths(allowedSigners, home), ...existingReadPaths(keyFile, home)])]
+
+  return { executable, socket, readFiles }
+}
+
+/** Nono command_policies section that mediates `op-ssh-sign` in its own sandbox with access to 1Password's agent socket. */
+export function buildOnePasswordCommandPolicies(signing: OnePasswordSigning): Record<string, unknown> {
+  const sandbox: Record<string, unknown> = {
+    fs_read: [".", "/tmp", "$TMPDIR", "/usr/bin"],
+    fs_write: ["/tmp", "$TMPDIR"],
+    environment: { set_vars: { SSH_AUTH_SOCK: signing.socket } },
+    unix_socket_bind: [signing.socket],
+  }
+  if (signing.readFiles.length) sandbox.fs_read_file = signing.readFiles
+  return {
+    commands: {
+      "op-ssh-sign": {
+        executable: signing.executable,
+        from: {
+          session: {
+            sandbox,
+            invocation_policy: {
+              default: "deny",
+              allow: [
+                { argv: { prefix: ["-Y", "sign", "-n", "git"] } },
+                { argv: { prefix: ["-Y", "verify", "-n", "git"] } },
+                { argv: { prefix: ["-Y", "check-novalidate", "-n", "git"] } },
+                { argv: { prefix: ["-Y", "find-principals"] } },
+              ],
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
 /** Writes the per-root nono profile (content-addressed, so concurrent writers agree) and returns its path. */
-export function writeRuntimeProfile(root: string, gitCommonDir: string | null, network: Record<string, unknown>): string {
+export function writeRuntimeProfile(
+  root: string,
+  gitCommonDir: string | null,
+  network: Record<string, unknown>,
+  commandPolicies?: Record<string, unknown>,
+): string {
   const dir = profileDir()
-  const profile = {
+  const profile: Record<string, unknown> = {
     extends: "default",
     meta: { name: "corral-runtime", description: "Corral per-root runtime sandbox profile" },
     groups: {
@@ -219,6 +367,7 @@ export function writeRuntimeProfile(root: string, gitCommonDir: string | null, n
     network,
     unsafe_macos_seatbelt_rules: buildSeatbeltRules(root, gitCommonDir, dir),
   }
+  if (commandPolicies) profile.command_policies = commandPolicies
   const json = JSON.stringify(profile, null, 2)
   const file = path.join(dir, createHash("sha256").update(json).digest("hex").slice(0, 16) + ".json")
   if (readSmallRegularFile(file, 1 << 20) !== json) {
@@ -269,6 +418,18 @@ export interface NonoCommand {
   root: string
 }
 
+/** Appends a git config override via GIT_CONFIG_COUNT/KEY_n/VALUE_n without clobbering existing entries. */
+export function appendGitConfigEnv(env: Record<string, string>, key: string, value: string): Record<string, string> {
+  const parsed = Number.parseInt(env.GIT_CONFIG_COUNT ?? "", 10)
+  const count = Number.isInteger(parsed) && parsed > 0 ? parsed : 0
+  return {
+    ...env,
+    GIT_CONFIG_COUNT: String(count + 1),
+    [`GIT_CONFIG_KEY_${count}`]: key,
+    [`GIT_CONFIG_VALUE_${count}`]: value,
+  }
+}
+
 /** Single source of truth for nono invocations. Throws on anything unexpected: callers must not fall back. */
 export function buildNonoCommand(input: {
   root: string
@@ -277,6 +438,8 @@ export function buildNonoCommand(input: {
   readFiles?: string[]
   /** The profile's `network` section. */
   network: Record<string, unknown>
+  /** Optional `command_policies` section (e.g. mediated 1Password signing). */
+  commandPolicies?: Record<string, unknown>
   options?: SandboxOptions
 }): NonoCommand {
   const options = input.options ?? {}
@@ -284,7 +447,7 @@ export function buildNonoCommand(input: {
   const bin = findNono(options)
   const root = validateRoot(input.root, options)
   const gitCommonDir = resolveGitCommonDir(root)
-  const profilePath = writeRuntimeProfile(root, gitCommonDir, input.network)
+  const profilePath = writeRuntimeProfile(root, gitCommonDir, input.network, input.commandPolicies)
   return {
     bin,
     profilePath,

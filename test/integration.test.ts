@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { HelperClient } from "../src/helper-client.ts"
 import { addEntries, configFile, readLog, setOverride, startApprovalServer, type ApprovalServer } from "../src/network.ts"
+import { detectOnePasswordSigning } from "../src/sandbox.ts"
 import type { PingResult } from "../src/types.ts"
 import { home, projectsTemp, repo, seedProject, sh, tempProject } from "./util.ts"
 
@@ -689,6 +690,37 @@ describe("shell wrapper", () => {
       expect(inWt("echo x > " + path.join(main, "file-in-main-worktree")).stderr).toContain("Operation not permitted")
     } finally {
       fs.rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test("1Password SSH commit signing works through nono command mediation without exposing the agent socket", () => {
+    const signing = detectOnePasswordSigning()
+    if (!signing) return
+    const repoDir = tempProject("corral-opsign-")
+    try {
+      sh(repoDir, "git init -q .")
+      const commit = run(
+        "git -c user.email=a@b -c user.name=n -c commit.gpgsign=true commit --allow-empty -m 'signed via 1password'",
+        { CORRAL_ROOT: repoDir },
+        repoDir,
+      )
+      expect(commit.status).toBe(0)
+      const verify = run("git verify-commit HEAD", { CORRAL_ROOT: repoDir }, repoDir)
+      expect(verify.status).toBe(0)
+      // Non-git namespaces are blocked by op-ssh-sign's invocation_policy.
+      const badNs = run("op-ssh-sign -Y sign -n ssh -f /dev/null", { CORRAL_ROOT: repoDir }, repoDir)
+      expect(badNs.status).not.toBe(0)
+      expect(badNs.stderr).toContain("command policy denied")
+      // Direct access to the 1Password agent socket from the shell remains denied.
+      const direct = run(
+        `/usr/bin/python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' ${JSON.stringify(signing.socket)}`,
+        { CORRAL_ROOT: repoDir },
+        repoDir,
+      )
+      expect(direct.status).not.toBe(0)
+      expect(direct.stderr).toContain("Operation not permitted")
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true })
     }
   })
 

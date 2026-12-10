@@ -2,7 +2,14 @@ import { spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { loadPolicy, nonoNetwork } from "./network.ts"
-import { buildNonoCommand, CorralError, scrubEnv } from "./sandbox.ts"
+import {
+  appendGitConfigEnv,
+  buildNonoCommand,
+  buildOnePasswordCommandPolicies,
+  CorralError,
+  detectOnePasswordSigning,
+  scrubEnv,
+} from "./sandbox.ts"
 
 function fail(message: string, code = 126): never {
   process.stderr.write(`corral: ${message}\n`)
@@ -39,13 +46,16 @@ export function runShellWrap(args: string[]): void {
   }
   let nono
   let cwd: string
+  let signing
   try {
     if (!env.CORRAL_ROOT) throw new CorralError("CORRAL_ROOT is not set; refusing to run unsandboxed")
+    signing = detectOnePasswordSigning()
     nono = buildNonoCommand({
       root: env.CORRAL_ROOT,
       command: resolveRealShell(env.CORRAL_REAL_SHELL),
       args,
       network: nonoNetwork(loadPolicy(), env.CORRAL_APPROVAL_SOCKET),
+      commandPolicies: signing ? buildOnePasswordCommandPolicies(signing) : undefined,
       options,
     })
     cwd = resolveCwd(nono.root, env.CORRAL_CWD ?? process.cwd())
@@ -53,7 +63,10 @@ export function runShellWrap(args: string[]): void {
     fail(`refused to sandbox this command: ${(error as Error).message}`)
   }
 
-  const child = spawn(nono.bin, nono.args, { cwd, env: scrubEnv(env), stdio: "inherit" })
+  let childEnv = scrubEnv(env)
+  // Point git at the shimmed `op-ssh-sign` on PATH instead of the absolute path in global git config.
+  if (signing) childEnv = appendGitConfigEnv(childEnv, "gpg.ssh.program", "op-ssh-sign")
+  const child = spawn(nono.bin, nono.args, { cwd, env: childEnv, stdio: "inherit" })
   const forward = (signal: NodeJS.Signals) => () => child.kill(signal)
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, forward(signal))
   child.on("error", (error) => fail(`could not start nono: ${error.message}`))

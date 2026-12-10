@@ -3,7 +3,19 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { buildNonoCommand, buildSeatbeltRules, CorralError, packageRoot, readSmallRegularFile, resolveGitCommonDir, scrubEnv, validateRoot } from "../src/sandbox.ts"
+import {
+  appendGitConfigEnv,
+  buildNonoCommand,
+  buildOnePasswordCommandPolicies,
+  buildSeatbeltRules,
+  CorralError,
+  detectOnePasswordSigning,
+  packageRoot,
+  readSmallRegularFile,
+  resolveGitCommonDir,
+  scrubEnv,
+  validateRoot,
+} from "../src/sandbox.ts"
 import { configDir, stateDir } from "../src/xdg.ts"
 import { home, sh, tempProject } from "./util.ts"
 
@@ -253,5 +265,95 @@ describe("nono profile", () => {
   test("fails closed for invalid roots and a missing nono", () => {
     expect(() => buildNonoCommand({ root: "/", command: "/bin/sh", network })).toThrow(CorralError)
     expect(() => buildNonoCommand({ root: scratch(), command: "/bin/sh", network, options: { nonoBin: "/nonexistent/nono" } })).toThrow(/nono not found/)
+  })
+})
+
+describe("1Password commit signing", () => {
+  test("detectOnePasswordSigning requires op-ssh-sign executable and a real unix socket", async () => {
+    const dir = scratch("corral-op-")
+    const fakeBin = path.join(dir, "op-ssh-sign")
+    const otherBin = path.join(dir, "ssh-keygen")
+    const signers = path.join(dir, "allowed_signers")
+    const keyFile = path.join(dir, "signing.pub")
+    const sockPath = path.join(dir, "agent.sock")
+    fs.writeFileSync(fakeBin, "#!/bin/sh\n", { mode: 0o755 })
+    fs.writeFileSync(otherBin, "#!/bin/sh\n", { mode: 0o755 })
+    fs.writeFileSync(signers, "a@b ssh-ed25519 AAAA\n")
+    fs.writeFileSync(keyFile, "ssh-ed25519 AAAA\n")
+
+    const net = await import("node:net")
+    const server = net.createServer()
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve))
+    try {
+      expect(detectOnePasswordSigning({ program: undefined, sockets: [sockPath] })).toBeUndefined()
+      expect(detectOnePasswordSigning({ program: otherBin, sockets: [sockPath] })).toBeUndefined()
+      expect(detectOnePasswordSigning({ program: fakeBin, sockets: [path.join(dir, "missing.sock")] })).toBeUndefined()
+
+      const detected = detectOnePasswordSigning({
+        program: fakeBin,
+        allowedSignersFile: signers,
+        signingKey: keyFile,
+        sockets: [sockPath],
+      })
+      expect(detected).toEqual({
+        executable: fs.realpathSync(fakeBin),
+        socket: path.join(fs.realpathSync(dir), "agent.sock"),
+        readFiles: [fs.realpathSync(signers), fs.realpathSync(keyFile)],
+      })
+
+      // A symlink to the socket (such as ~/.1password/agent.sock) resolves to the real socket path.
+      const linkSock = path.join(dir, "link.sock")
+      fs.symlinkSync(sockPath, linkSock)
+      const viaLink = detectOnePasswordSigning({ program: fakeBin, sockets: [linkSock] })
+      expect(viaLink?.socket).toBe(path.join(fs.realpathSync(dir), "agent.sock"))
+
+      // Inline public keys are not treated as files.
+      const inline = detectOnePasswordSigning({
+        program: fakeBin,
+        signingKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAtest",
+        sockets: [sockPath],
+      })
+      expect(inline?.readFiles).toEqual([])
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
+  test("generated profile with 1Password command policy validates with nono", () => {
+    const dir = scratch()
+    const commandPolicies = buildOnePasswordCommandPolicies({
+      executable: "/bin/sh",
+      socket: "/tmp/corral-fake-agent.sock",
+      readFiles: ["/etc/hosts"],
+    })
+    const command = buildNonoCommand({ root: dir, command: "/bin/sh", args: ["-c", "true"], network, commandPolicies })
+    const result = spawnSync(command.bin, ["profile", "validate", command.profilePath], { encoding: "utf8" })
+    expect(result.status).toBe(0)
+    const profile = JSON.parse(fs.readFileSync(command.profilePath, "utf8"))
+    expect(profile.command_policies.commands["op-ssh-sign"].executable).toBe("/bin/sh")
+    expect(profile.command_policies.commands["op-ssh-sign"].from.session.sandbox.unix_socket_bind).toEqual(["/tmp/corral-fake-agent.sock"])
+    expect(profile.command_policies.commands["op-ssh-sign"].from.session.invocation_policy.default).toBe("deny")
+  })
+
+  test("appendGitConfigEnv preserves existing GIT_CONFIG_* entries", () => {
+    expect(appendGitConfigEnv({ PATH: "/bin" }, "gpg.ssh.program", "op-ssh-sign")).toEqual({
+      PATH: "/bin",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "gpg.ssh.program",
+      GIT_CONFIG_VALUE_0: "op-ssh-sign",
+    })
+    expect(
+      appendGitConfigEnv(
+        { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "a.b", GIT_CONFIG_VALUE_0: "1" },
+        "gpg.ssh.program",
+        "op-ssh-sign",
+      ),
+    ).toEqual({
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: "a.b",
+      GIT_CONFIG_VALUE_0: "1",
+      GIT_CONFIG_KEY_1: "gpg.ssh.program",
+      GIT_CONFIG_VALUE_1: "op-ssh-sign",
+    })
   })
 })

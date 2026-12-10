@@ -149,6 +149,7 @@ Changes take effect on the next command and for any new unknown hosts on running
 - **`read`, `edit`, `write`, `patch`:** only `execute` is replaced; tool names, schemas, and OpenCode's diff/permission prompts stay intact. File operations run in a long-running helper process inside `nono` (with no network access), so the kernel enforces every syscall. Writes plan first and commit only if files are unchanged since planning.
 - **Protected paths inside the project:** `.git` (cannot be renamed away), `.git/hooks`, `.git/config`, `.git/config.worktree`, `.opencode`, `opencode.json*`, and `.envrc` (plus symlink targets of any of these) are read-only inside the sandbox. Corral's own checkout, `~/.config/corral`, and `~/.local/state/corral` are read-only too. For git worktrees, the main repository's `hooks`, `config`, and `config.worktree` are protected after verifying worktree pointers.
 - **Launcher:** `bin/corral` starts Bun from corral's package directory with `--no-env-file`, so an untrusted workspace's `bunfig.toml` or `.env` is never loaded outside the sandbox.
+- **1Password SSH commit signing:** when your global git config sets `gpg.ssh.program` to `op-ssh-sign` and the 1Password SSH agent socket is present, corral adds a nono `command_policies` shim for `op-ssh-sign` restricted to git signing/verification (`-Y sign|verify|check-novalidate -n git` and `-Y find-principals`) and points `git` at the shim via `GIT_CONFIG_*`. Only `op-ssh-sign` can reach the 1Password agent socket; all other processes in the sandbox remain denied.
 - **Fail closed once active:** hooks are always installed. An invalid root, missing `nono`, invalid network policy, or crashed helper fails the tool call with an error instead of falling back to unsandboxed execution.
 
 ## Known limitations
@@ -159,7 +160,6 @@ Changes take effect on the next command and for any new unknown hosts on running
 - OpenCode v2 has a cold-start race where the first shell command at a location can run before plugins finish loading, bypassing the sandbox until the plugin is active.
 - Replacing the shell with `corral-shell` affects OpenCode's shell detection after the hook; shell-specific syntax handling in Desktop is untested.
 - Network policy applies only to sandboxed shell commands. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect, macOS DNS lookups still go out, and `unknown: "ask"` denies unless an OpenCode Desktop window answers in time (TUI-only and headless `opencode serve` sessions never answer). There is no credential proxy yet.
-- Signed commits through 1Password's `op-ssh-sign` fail inside the sandbox.
 - macOS only.
 - The OpenCode GUI plugin API (`./gui-experimental`) is experimental and may change between releases.
 
