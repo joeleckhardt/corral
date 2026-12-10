@@ -1,42 +1,101 @@
 # corral
 
-Prototype OpenCode v2 server plugin that runs the agent's shell commands and its built-in `read`, `edit`, `write` and `patch` tools inside a [nono](https://nono.sh) kernel sandbox. The sandbox is scoped to the project directory of each OpenCode location (`ctx.location.directory`). The model never supplies the root.
+OpenCode v2 plugin that runs the agent's shell commands and its built-in `read`, `edit`, `write` and `patch` tools inside a [nono](https://nono.sh) kernel sandbox, scoped to the current project directory.
 
 ## Requirements
 
-- macOS (the per-root read-only rules are Seatbelt rules)
-- [`nono`](https://nono.sh) on `PATH` (or `/opt/homebrew/bin/nono`, or `CORRAL_NONO_BIN`)
-- OpenCode v2, or `bun`, to run the TypeScript sources
+- macOS (the per-root read-only rules use macOS Seatbelt)
+- [`nono`](https://nono.sh) on `PATH` (or at `/opt/homebrew/bin/nono`, or configured via `nonoBin` / `CORRAL_NONO_BIN`)
+- OpenCode v2 (2.5.0 or newer for the Desktop UI)
+- `bun` (to build the Desktop UI bundle and run tests)
 
-## Try it
+## Install
 
-Load the checkout as a local plugin in a scratch project's `opencode.json`:
+Clone the repository and build the Desktop UI bundle:
 
-```json
-{ "plugins": ["/path/to/corral"] }
+```sh
+git clone <repo-url> /path/to/corral
+cd /path/to/corral
+bun install && bun run build
 ```
 
-Pass options with the object form:
+Re-run `bun run build` after pulling updates to rebuild `dist/gui-experimental.cjs`. Without that file, the sandbox still works, but the Desktop UI will not appear.
 
-```json
-{ "plugins": [{ "package": "/path/to/corral", "options": { "allowedRoots": ["/Users/me/work"] } }] }
+## Enable in OpenCode
+
+You can enable corral globally (recommended if you want the OpenCode Desktop UI) or per project.
+
+### Global (with OpenCode Desktop UI)
+
+OpenCode Desktop only loads GUI plugins configured in your **global** `~/.config/opencode/opencode.json(c)`. Add corral there:
+
+```jsonc
+// ~/.config/opencode/opencode.json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["/path/to/corral"]
+}
 ```
 
-## What it does
+Alternatively, symlink the checkout into `~/.config/opencode/plugins/corral`.
 
-- **Shell:** a `create.before` hook swaps OpenCode's shell for `bin/corral-shell`. It validates the root, scrubs secret-looking environment variables and runs the real shell under `nono run`.
-- **`read`, `edit`, `write` and `patch`:** only `execute` is replaced. Names, descriptions and schemas stay OpenCode's. Permission prompts (with the diff for `edit`, `write` and `patch`) still go through `ctx.permission.assert`. Writes plan first and commit only if every file is unchanged since the plan. The file work happens in a long-running helper that itself runs inside `nono`, so the kernel enforces every syscall.
-- **Root validation:** the root must be a directory strictly inside `~/Projects`, `~/.local/share/opencode/worktree`, the system temp dir, or an `allowedRoots` entry (also `CORRAL_ALLOWED_ROOTS`, colon-separated). `/`, `$HOME` and its parents are always refused.
-- **Read-only inside the root:** `.git/hooks`, `.git/config`, `.git/config.worktree`, `.git` itself (no rename, even before `git init`), `.opencode`, `opencode.json*` and `.envrc`, plus the real targets of any of these that are symlinks. Corral's own checkout is read-only too, and so is the runtime profile directory (`~/.local/state/corral/profiles`). For git worktrees the main repository's `hooks`, `config` and `config.worktree` are protected too, after verifying the worktree pointers.
-- **Launcher:** `bin/corral` starts Bun from the package directory with `--no-env-file`, so a workspace `bunfig.toml` (with `preload`) or `.env` is never loaded outside the sandbox. The shell keeps the requested working directory if it is inside the root and refuses one outside it.
-- **Fail closed once active:** hooks are always installed. An invalid root, a missing `nono` or a crashed helper makes the call fail with a readable error. Nothing falls back to an unsandboxed path after the plugin has loaded.
+Quit and reopen OpenCode Desktop if it does not pick up the new plugin automatically. You should then see:
 
-## Network
+- **Settings → Extensions → Plugins → corral** (toggle its Desktop UI on or off)
+- **Settings → Corral** (configure network policy and view recent decisions)
 
-Network access goes through nono's proxy. Known sites pass, a deny list is blocked, and everything else follows a default. Two optional JSON files hold the policy, all fields optional:
+> **Note:** Loading corral globally sandboxes **every** project you open in OpenCode.
+> - By default, corral only sandboxes projects inside `~/Projects`, `~/.local/share/opencode/worktree`, or `$TMPDIR`. Projects located elsewhere will refuse to run shell/file tools until you add a parent directory to `allowedRoots` (see below).
+> - To disable corral for a single project, add `"-corral"` to that project's `opencode.json`:
+>   ```json
+>   { "plugins": ["-corral"] }
+>   ```
 
-- `~/.config/corral/network.json`: yours to edit (a read-only Nix symlink works). `$XDG_CONFIG_HOME` is honoured.
-- `~/.local/state/corral/network.json`: overrides written by `corral net`. `$XDG_STATE_HOME` is honoured. Decisions are appended to `network-log.jsonl` next to it.
+### Per project (server sandbox only, no Desktop UI)
+
+To try corral on a single project without enabling it globally, add it to that project's `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["/path/to/corral"]
+}
+```
+
+The shell and file sandboxing work immediately for that project, and you can manage network policy via `bin/corral net`, but OpenCode Desktop will not show **Settings → Corral** or approval dialogs because Desktop only loads GUI plugins from the global config.
+
+## Plugin options
+
+Use the object form in `opencode.json(c)` to configure corral:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/path/to/corral",
+      "options": {
+        "allowedRoots": ["/Users/me/work"],
+        "nonoBin": "/opt/homebrew/bin/nono"
+      }
+    }
+  ]
+}
+```
+
+| Option | Env var fallback | Description |
+| --- | --- | --- |
+| `allowedRoots` | `CORRAL_ALLOWED_ROOTS` (colon-separated) | Extra parent directories corral is allowed to sandbox projects under (in addition to `~/Projects`, `~/.local/share/opencode/worktree`, and `$TMPDIR`). A project must be strictly inside an allowed directory (not the directory itself); `/`, `$HOME`, and parents of `$HOME` are always refused. |
+| `nonoBin` | `CORRAL_NONO_BIN` | Explicit path to the `nono` binary if it is not on `PATH` or at `/opt/homebrew/bin/nono`. |
+
+## Network policy
+
+Sandboxed shell commands route network access through nono's proxy. Known hosts from a preset pass, denied hosts are blocked, and everything else follows `unknown`.
+
+Policy is loaded from two optional JSON files (all fields optional):
+
+- `~/.config/corral/network.json` — static config you manage yourself (read-only symlinks such as Nix/Home Manager work). Honours `$XDG_CONFIG_HOME`.
+- `~/.local/state/corral/network.json` — mutable overrides edited by `corral net` and OpenCode Desktop. Honours `$XDG_STATE_HOME`. Decisions are logged to `network-log.jsonl` next to it.
 
 ```json
 {
@@ -48,56 +107,66 @@ Network access goes through nono's proxy. Known sites pass, a deny list is block
 }
 ```
 
-- `preset`: a nono network profile (`minimal`, `developer`, `claude-code`, `codex`, `opencode`, `enterprise`) or `none`.
-- `allow` / `deny`: hostname patterns only: `example.com`, `*.example.com` (subdomains), `jenkins.*.ci.example.com` (a whole-label `*` matches one label), `*`, IPv4 and IPv6 addresses. No URLs, paths or ports. Deny wins. The lists of both files are merged; `preset`, `unknown` and `localhost` from the overrides win.
-- `unknown`: `allow` (and log), `deny` or `ask` for hosts on neither list. The default is `allow`.
-- `localhost`: lets the sandbox connect to and listen on localhost ports (default `true`; without it the agent cannot reach its own dev server). Off also denies loopback addresses through the proxy. macOS Seatbelt cannot restrict binding by address, so with `true` sandboxed processes can listen on all interfaces, and a dev server the agent starts may be reachable from the LAN.
+### Fields
 
-The policy is re-read for every command, and the plugin's approval server re-reads it for every host nono hasn't decided: a host on the current deny list is refused, one on the current allow list is granted, and the rest follow `unknown`. A running command keeps the policy it started with for hosts on its static lists and for hosts it was already granted; changes apply to new commands and to new unknown hosts. An invalid, unreadable or oversized (over 64 KiB) file makes shell commands refuse to run. The shell wrapper takes the policy locations and the approval socket from the plugin, not from the session's environment, and `NONO_*` variables are dropped. The file helper never has network access.
+- **`preset`** (default `"developer"`): a nono network profile (`minimal`, `developer`, `claude-code`, `codex`, `opencode`, `enterprise`) or `"none"`.
+- **`allow` / `deny`**: hostname patterns (`example.com`, `*.example.com`, `jenkins.*.ci.example.com`, `*`, IPv4, IPv6). No URLs, paths, or ports. Deny always wins over allow. Lists from both files are merged; scalar fields (`preset`, `unknown`, `localhost`) from the overrides file win.
+- **`unknown`** (default `"allow"`): what happens when a host matches neither list:
+  - `"allow"` — allow and log
+  - `"ask"` — prompt via the OpenCode Desktop approval dialog (denies after 60 seconds or if no Desktop window answers)
+  - `"deny"` — block
+- **`localhost`** (default `true`): allow sandboxed processes to connect to and listen on localhost ports (needed for local dev servers). Turning it off also blocks loopback addresses through the proxy. Note that macOS Seatbelt cannot restrict binding by interface, so with `true` a dev server started by the agent may be reachable on the LAN.
 
-```fish
+### Managing from Desktop
+
+In **Settings → Corral** (when corral is loaded globally):
+
+- Change `preset`, `unknown` ("Other hosts"), and `localhost`.
+- Add or remove allowed and denied host patterns (entries from `~/.config/corral/network.json` are marked "from config" and read-only).
+- Inspect the last 50 network decisions and click **Allow** or **Deny** on any concrete host.
+- When **Other hosts** is set to **Ask**, reaching an unknown host opens an approval dialog in every Desktop window (and sends a system notification if the app is in the background) with choices: **Deny**, **Allow once**, **Allow for this command**, **Always allow**, and **Always deny**.
+
+All UI edits write to `~/.local/state/corral/network.json` (the same file `corral net` uses). The plugin's RPC requires the OpenCode server password, which sandboxed processes do not have, so the agent cannot answer its own prompts or modify policy.
+
+### Managing from the CLI
+
+```sh
 bin/corral net show
 bin/corral net allow api.linear.app
 bin/corral net deny pastebin.com
 bin/corral net forget pastebin.com
-bin/corral net unknown deny
-bin/corral net localhost off
-bin/corral net preset minimal
+bin/corral net unknown ask          # allow | ask | deny
+bin/corral net localhost off        # on | off
+bin/corral net preset minimal       # none | minimal | developer | claude-code | codex | opencode | enterprise
 bin/corral net log 20
 ```
 
-## Desktop
+Changes take effect on the next command and for any new unknown hosts on running commands (already-decided static hosts and previously granted hosts stay as they were when the command started). An unreadable, invalid, or oversized (> 64 KiB) policy file causes shell commands to fail closed.
 
-OpenCode Desktop (2.5.0 or newer) gets a settings page and an approval dialog from the plugin's `./gui-experimental` bundle. Build it once, and again after pulling:
+## How the sandbox works
 
-```fish
-bun install && bun run build
-```
-
-Without `dist/gui-experimental.cjs` the server part still loads and the UI is simply absent. Restart the app after building.
-
-- **Settings › Corral:** preset, what to do with unknown hosts, localhost, the allowed and denied hosts (entries from `~/.config/corral/network.json` are marked "from config" and read-only, the rest can be removed) and the last 50 decisions, each with Allow and Deny buttons. Changes go to the overrides file, the same one `corral net` writes.
-- **Approval dialog:** with `unknown: "ask"`, a sandboxed command that reaches an unknown host opens a dialog in every window, plus a system notification when the app is in the background. Deny, Allow once, Allow for this command, Always allow and Always deny are the choices. The "always" choices write to the overrides file. No answer within 60 seconds, or dismissing the dialog, denies. A host that is not a single hostname or IP (such as `*`) is denied without asking, and an approval that arrives after a newer deny rule or after localhost was turned off is refused.
-- The plugin's RPC needs the server password, which the sandboxed agent does not have, so it cannot answer its own prompts or change the policy.
-
-The GUI plugin API is experimental and may change between OpenCode releases.
+- **Shell:** a `create.before` hook replaces OpenCode's shell with `bin/corral-shell`, which validates the project root, scrubs secret-looking environment variables (`*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `OPENAI_*`, `ANTHROPIC_*`, `DATABASE_URL`, `SSH_AUTH_SOCK`, `NONO_*`, etc.), and runs the real shell inside `nono run`.
+- **`read`, `edit`, `write`, `patch`:** only `execute` is replaced; tool names, schemas, and OpenCode's diff/permission prompts stay intact. File operations run in a long-running helper process inside `nono` (with no network access), so the kernel enforces every syscall. Writes plan first and commit only if files are unchanged since planning.
+- **Protected paths inside the project:** `.git` (cannot be renamed away), `.git/hooks`, `.git/config`, `.git/config.worktree`, `.opencode`, `opencode.json*`, and `.envrc` (plus symlink targets of any of these) are read-only inside the sandbox. Corral's own checkout, `~/.config/corral`, and `~/.local/state/corral` are read-only too. For git worktrees, the main repository's `hooks`, `config`, and `config.worktree` are protected after verifying worktree pointers.
+- **Launcher:** `bin/corral` starts Bun from corral's package directory with `--no-env-file`, so an untrusted workspace's `bunfig.toml` or `.env` is never loaded outside the sandbox.
+- **Fail closed once active:** hooks are always installed. An invalid root, missing `nono`, invalid network policy, or crashed helper fails the tool call with an error instead of falling back to unsandboxed execution.
 
 ## Known limitations
 
-- Only `shell`, `read`, `edit`, `write` and `patch` are covered. `glob`, `grep`, `webfetch`, MCP servers, LSP and formatters still run unsandboxed in the server.
-- Nono's default profile also allows writes to the shared temp dir (`$TMPDIR`) and user caches, outside the project.
-- A multi-file `patch` is not atomic: if the sandbox refuses a later file, the earlier ones stay changed.
-- The Desktop terminal pane (PTYs) does not go through `shell.create.before` and is not sandboxed.
-- OpenCode can run the first shell command at a location before its plugins finish loading (a cold-start race in OpenCode v2's plugin lifecycle). That command then runs with the normal, unsandboxed shell, so the fail-closed behaviour only applies once the plugin is active. See the e2e test.
-- Setting `corral-shell` as the shell changes OpenCode's shell detection after the hook (for example shell-specific syntax handling). This is untested in Desktop and needs investigation.
-- Network policy only covers the shell. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect at all, macOS DNS lookups still go out, and `unknown: "ask"` denies unless the Desktop dialog is answered in time (the terminal UI and `opencode serve` without a Desktop window never answer). `webfetch` and MCP servers are not covered, and there is no credential proxy.
+- Only `shell`, `read`, `edit`, `write`, and `patch` are sandboxed. `glob`, `grep`, `webfetch`, MCP servers, LSP, formatters, and the Desktop terminal pane (PTYs) still run unsandboxed.
+- Nono's default profile allows writes to `$TMPDIR` and macOS user caches outside the project.
+- Multi-file `patch` is not atomic: if the sandbox refuses a later file, earlier files remain modified.
+- OpenCode v2 has a cold-start race where the first shell command at a location can run before plugins finish loading, bypassing the sandbox until the plugin is active.
+- Replacing the shell with `corral-shell` affects OpenCode's shell detection after the hook; shell-specific syntax handling in Desktop is untested.
+- Network policy applies only to sandboxed shell commands. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect, macOS DNS lookups still go out, and `unknown: "ask"` denies unless an OpenCode Desktop window answers in time (TUI-only and headless `opencode serve` sessions never answer). There is no credential proxy yet.
 - Signed commits through 1Password's `op-ssh-sign` fail inside the sandbox.
 - macOS only.
+- The OpenCode GUI plugin API (`./gui-experimental`) is experimental and may change between releases.
 
 ## Development
 
 ```sh
-bun run build   # the Desktop bundle, dist/gui-experimental.cjs
-bun run typecheck
-bun test        # needs nono and opencode; the e2e test starts a real `opencode serve`
+bun run build      # build the Desktop UI bundle (dist/gui-experimental.cjs)
+bun run typecheck  # TypeScript check
+bun test           # requires nono and opencode; e2e tests start a real `opencode serve`
 ```
