@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import readline from "node:readline"
+import { loadPolicy } from "./network.ts"
 import { resolveRuntime } from "./runtime.ts"
 import { buildNonoCommand, CorralError, scrubEnv, type SandboxOptions } from "./sandbox.ts"
 
@@ -24,6 +25,7 @@ interface Running {
   child: ChildProcessWithoutNullStreams
   pending: Map<number, Pending>
   stderr: string
+  profilePath: string
 }
 
 interface Response {
@@ -53,22 +55,30 @@ export class HelperClient {
     private readonly options: SandboxOptions = {},
   ) {}
 
-  private start(): Promise<Running> {
+  private buildCommand() {
+    const runtime = resolveRuntime()
+    const policy = loadPolicy(this.root)
+    const nono = buildNonoCommand({
+      root: this.root,
+      command: runtime.command,
+      args: runtime.args,
+      // OpenCode Desktop's bundled CLI lives under ~/Library/Application Support, which is not readable by default.
+      readFiles: [runtime.command],
+      readDirs: policy.readDirs,
+      writeDirs: policy.writeDirs,
+      network: { block: true },
+      options: this.options,
+    })
+    return { runtime, nono }
+  }
+
+  private start(precomputed?: ReturnType<HelperClient["buildCommand"]>): Promise<Running> {
     this.starting ??= Promise.resolve().then(() => {
-      const runtime = resolveRuntime()
-      const nono = buildNonoCommand({
-        root: this.root,
-        command: runtime.command,
-        args: runtime.args,
-        // OpenCode Desktop's bundled CLI lives under ~/Library/Application Support, which is not readable by default.
-        readFiles: [runtime.command],
-        network: { block: true },
-        options: this.options,
-      })
+      const { runtime, nono } = precomputed ?? this.buildCommand()
       // Secrets stay out of the helper; BUN_BE_BUN is the one thing the runtime needs.
       const env = { ...scrubEnv(process.env), ...runtime.env }
       const child = spawn(nono.bin, nono.args, { cwd: nono.root, env, stdio: ["pipe", "pipe", "pipe"] })
-      const running: Running = { child, pending: new Map(), stderr: "" }
+      const running: Running = { child, pending: new Map(), stderr: "", profilePath: nono.profilePath }
 
       const fail = (reason: string) => {
         if (this.running === running) this.running = undefined
@@ -122,7 +132,16 @@ export class HelperClient {
     options: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<T> {
     if (this.disposed) throw new CorralError("corral helper has been disposed")
-    const running = this.running ?? (await this.start())
+    // Re-evaluate the profile if extra directories changed; restart the helper transparently if so.
+    let running = this.running
+    if (running && running.pending.size === 0) {
+      const next = this.buildCommand()
+      if (next.nono.profilePath !== running.profilePath) {
+        this.retire(running)
+        running = await this.start(next)
+      }
+    }
+    running ??= await this.start()
     if (this.disposed) {
       this.retire(running)
       throw new CorralError("corral helper has been disposed")

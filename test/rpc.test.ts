@@ -175,7 +175,7 @@ describe("ask and answer", () => {
     const events: any[] = []
     const asks = createAsks(async (name, data) => void events.push({ name, data }))
     for (const decision of ["always_allow", "always_deny"] as const) {
-      const result = asks.ask({ root: "/proj", host: "*", port: 443 })
+      const result = asks.ask({ kind: "network", root: "/proj", host: "*", port: 443 })
       const { id } = events.findLast((event) => event.name === "ask").data
       expect(() => asks.answer(id, decision)).toThrow(CorralError)
       expect(await result).toBeUndefined()
@@ -220,9 +220,19 @@ describe("rpc handlers", () => {
   test("policy, update and log", async () => {
     const initial: any = await handlers.policy({}, context)
     expect(initial.root).toBe("/proj")
-    expect(initial.merged).toEqual({ preset: "developer", allow: [], deny: [], unknown: "ask", localhost: true })
+    expect(initial.merged).toEqual({
+      preset: "developer",
+      allow: [],
+      deny: [],
+      unknown: "ask",
+      localhost: true,
+      readDirs: [],
+      writeDirs: [],
+      tools: {},
+    })
     expect(initial.overrides).toEqual({ unknown: "ask" })
     expect(initial.projectOverrides).toEqual({})
+    expect(Array.isArray(initial.toolPresets)).toBe(true)
     const updated: any = await handlers.update({ preset: "minimal", add: { list: "allow", hosts: ["a.com", "b.com"] } }, context)
     expect(updated.overrides).toEqual({ unknown: "ask", preset: "minimal", allow: ["a.com", "b.com"] })
     expect(((await handlers.update({ add: { list: "deny", hosts: ["a.com"] }, localhost: false }, context)) as any).overrides).toEqual({
@@ -249,6 +259,32 @@ describe("rpc handlers", () => {
     await handlers.update({ add: { list: "allow", hosts: ["a.com"] } }, context)
     addEntries("allow", ["b.com"])
     expect(((await handlers.update({ add: { list: "allow", hosts: ["c.com"] } }, context)) as any).overrides.allow).toEqual(["a.com", "b.com", "c.com"])
+  })
+
+  test("command approvals resolve via the webhook and persist per project or globally", async () => {
+    const { asks, server, waitAsk } = await setup()
+    const postCmd = (command: string, args: string[]) =>
+      new Promise<string>((resolve, reject) => {
+        const req = http.request({ socketPath: server.socket, method: "POST", path: "/" }, (res) => {
+          let text = ""
+          res.on("data", (chunk) => (text += chunk))
+          res.on("end", () => resolve(JSON.parse(text).decision))
+        })
+        req.on("error", reject)
+        req.end(JSON.stringify({ request: { capability_type: "command", command, args } }))
+      })
+    try {
+      const h = createHandlers(asks, "/proj")
+      await h.update({ scope: "project", setTool: { name: "aws", mode: "ask" } }, context)
+      const pending = postCmd("aws", ["aws", "s3", "ls"])
+      const ask = await waitAsk()
+      expect(ask).toMatchObject({ kind: "command", root: "/proj", command: "aws", args: ["aws", "s3", "ls"] })
+      expect(asks.answer(ask.id, "allow_project")).toBe(true)
+      expect(await pending).toBe("allow_session")
+      expect(JSON.parse(fs.readFileSync(projectOverridesFile("/proj"), "utf8")).tools).toEqual({ aws: "allow" })
+    } finally {
+      await closeAll(server)
+    }
   })
 
   test("invalid input becomes an invalid error carrying the message", async () => {

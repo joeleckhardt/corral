@@ -4,12 +4,17 @@ export const DECISIONS = ["allow_once", "allow_session", "allow_project", "alway
 export type Decision = (typeof DECISIONS)[number]
 export type PolicyScope = "global" | "project"
 
+export type ToolMode = "allow" | "ask" | "deny"
+
 export interface PolicyFields {
   preset?: string
   allow?: string[]
   deny?: string[]
   unknown?: "allow" | "ask" | "deny"
   localhost?: boolean
+  readDirs?: string[]
+  writeDirs?: string[]
+  tools?: Record<string, ToolMode>
 }
 
 export interface PolicyUpdate {
@@ -20,6 +25,15 @@ export interface PolicyUpdate {
   localhost?: boolean | null
   add?: { list: "allow" | "deny"; hosts: string[] }
   forget?: string[]
+  addDir?: { access: "read" | "write"; dirs: string[] }
+  forgetDir?: string[]
+  setTool?: { name: string; mode: ToolMode | null }
+}
+
+export interface ToolPresetInfo {
+  name: string
+  description: string
+  installed: boolean
 }
 
 export interface PolicyResult {
@@ -31,22 +45,29 @@ export interface PolicyResult {
   overrides: PolicyFields
   projectOverrides: PolicyFields
   merged: Required<PolicyFields>
+  toolPresets?: ToolPresetInfo[]
 }
 
 export interface LogEntry {
+  kind?: "network" | "command"
   time: string
   decision: string
-  host: string
-  port: number
+  host?: string
+  port?: number
+  command?: string
+  args?: string[]
   root: string
   mode: string
 }
 
 export interface AskEvent {
   id: string
+  kind?: "network" | "command"
   root: string
-  host: string
-  port: number
+  host?: string
+  port?: number
+  command?: string
+  args?: string[]
   expires: number
 }
 

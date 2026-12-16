@@ -1,9 +1,12 @@
 import { randomBytes } from "node:crypto"
 import {
+  addDirEntries,
   addEntries,
   configFile,
+  forgetDirEntries,
   forgetEntries,
   isConcreteHost,
+  isValidToolName,
   loadPolicy,
   overridesFile,
   projectOverridesFile,
@@ -13,10 +16,12 @@ import {
   readProjectOverrides,
   refusedBy,
   setOverride,
+  setToolOverride,
   type AskRequest,
   type AskResult,
+  type ToolMode,
 } from "./network.ts"
-import { CorralError } from "./sandbox.ts"
+import { BUILTIN_TOOL_PRESETS, CorralError, which } from "./sandbox.ts"
 import { DECISIONS, type AskEvent, type Decision, type LogEntry, type PolicyResult, type PolicyScope } from "./rpc.ts"
 
 export const ASK_TIMEOUT_MS = 60_000
@@ -25,8 +30,10 @@ const MAX_LOG = 500
 type Emit = (name: "ask" | "settled", data: Record<string, unknown>) => Promise<void>
 
 interface Pending {
+  kind: "network" | "command"
   root: string
-  host: string
+  host?: string
+  command?: string
   expires: number
   settle(result: AskResult): void
 }
@@ -36,13 +43,15 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
   const pending = new Map<string, Pending>()
   let closed = false
 
-  const ask = ({ root, host, port, signal }: AskRequest) =>
+  const ask = ({ kind, root, host, port, command, args, signal }: AskRequest) =>
     new Promise<AskResult>((resolve) => {
       if (closed || signal?.aborted) return resolve(undefined)
       const id = randomBytes(8).toString("hex")
       const entry: Pending = {
+        kind,
         root,
         host,
+        command,
         expires: Date.now() + timeoutMs,
         settle: (result) => {
           if (!pending.delete(id)) return
@@ -54,7 +63,16 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
       const timer = setTimeout(() => entry.settle(undefined), timeoutMs)
       pending.set(id, entry)
       signal?.addEventListener("abort", () => entry.settle(undefined), { once: true })
-      const event: AskEvent = { id, root, host, port, expires: entry.expires }
+      const event: AskEvent = {
+        id,
+        kind,
+        root,
+        ...(host !== undefined ? { host } : {}),
+        ...(port !== undefined ? { port } : {}),
+        ...(command !== undefined ? { command } : {}),
+        ...(args !== undefined ? { args } : {}),
+        expires: entry.expires,
+      }
       emit("ask", { ...event }).catch(() => entry.settle(undefined))
     })
 
@@ -69,13 +87,24 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
     const remembers = decision === "always_allow" || decision === "always_deny" || decision === "allow_project" || decision === "deny_project"
     const isDeny = decision === "deny" || decision === "deny_project" || decision === "always_deny"
     try {
-      if (remembers && !isConcreteHost(entry.host)) throw new CorralError("only a single host can be remembered")
-      // A newer deny rule or a turned-off localhost wins over an approval that was waiting for the user.
-      if (!isDeny && refusedBy(loadPolicy(entry.root), entry.host)) throw new CorralError(`${entry.host} is denied by the current policy`)
-      if (decision === "allow_project") addEntries("allow", [entry.host], true, entry.root)
-      if (decision === "deny_project") addEntries("deny", [entry.host], false, entry.root)
-      if (decision === "always_allow") addEntries("allow", [entry.host], true)
-      if (decision === "always_deny") addEntries("deny", [entry.host])
+      if (entry.kind === "command") {
+        const cmd = entry.command ?? ""
+        if (remembers && !isValidToolName(cmd)) throw new CorralError("invalid tool name")
+        if (!isDeny && loadPolicy(entry.root).tools[cmd] === "deny") throw new CorralError(`${cmd} is denied by the current policy`)
+        if (decision === "allow_project") setToolOverride(cmd, "allow", entry.root)
+        if (decision === "deny_project") setToolOverride(cmd, "deny", entry.root)
+        if (decision === "always_allow") setToolOverride(cmd, "allow")
+        if (decision === "always_deny") setToolOverride(cmd, "deny")
+      } else {
+        const host = entry.host ?? ""
+        if (remembers && !isConcreteHost(host)) throw new CorralError("only a single host can be remembered")
+        // A newer deny rule or a turned-off localhost wins over an approval that was waiting for the user.
+        if (!isDeny && refusedBy(loadPolicy(entry.root), host)) throw new CorralError(`${host} is denied by the current policy`)
+        if (decision === "allow_project") addEntries("allow", [host], true, entry.root)
+        if (decision === "deny_project") addEntries("deny", [host], false, entry.root)
+        if (decision === "always_allow") addEntries("allow", [host], true)
+        if (decision === "always_deny") addEntries("deny", [host])
+      }
     } catch (error) {
       entry.settle(undefined)
       throw error
@@ -106,6 +135,11 @@ const snapshot = (root?: string): PolicyResult => ({
   overrides: readOverrides(),
   projectOverrides: root ? readProjectOverrides(root) : {},
   merged: loadPolicy(root),
+  toolPresets: BUILTIN_TOOL_PRESETS.map((preset) => ({
+    name: preset.name,
+    description: preset.description,
+    installed: Boolean(which(preset.name)),
+  })),
 })
 
 const record = (value: unknown): Record<string, unknown> => {
@@ -123,7 +157,9 @@ const SCALARS = ["preset", "unknown", "localhost"] as const
 function update(input: unknown, defaultRoot?: string) {
   const patch = record(input)
   for (const key of Object.keys(patch)) {
-    if (!["scope", "root", ...SCALARS, "add", "forget"].includes(key)) throw new CorralError(`unknown key "${key}"`)
+    if (!["scope", "root", ...SCALARS, "add", "forget", "addDir", "forgetDir", "setTool"].includes(key)) {
+      throw new CorralError(`unknown key "${key}"`)
+    }
   }
   const scope = (patch.scope ?? "global") as PolicyScope
   if (scope !== "global" && scope !== "project") throw new CorralError(`"scope" must be global or project`)
@@ -141,6 +177,20 @@ function update(input: unknown, defaultRoot?: string) {
     addEntries(list, hostList(hosts), false, targetRoot)
   }
   if (patch.forget !== undefined) forgetEntries(hostList(patch.forget), targetRoot)
+  if (patch.addDir !== undefined) {
+    const { access, dirs } = record(patch.addDir)
+    if (access !== "read" && access !== "write") throw new CorralError(`"addDir.access" must be read or write`)
+    addDirEntries(access === "read" ? "readDirs" : "writeDirs", hostList(dirs), targetRoot)
+  }
+  if (patch.forgetDir !== undefined) forgetDirEntries(hostList(patch.forgetDir), targetRoot)
+  if (patch.setTool !== undefined) {
+    const { name, mode } = record(patch.setTool)
+    if (typeof name !== "string") throw new CorralError(`"setTool.name" must be a string`)
+    if (mode !== null && mode !== "allow" && mode !== "ask" && mode !== "deny") {
+      throw new CorralError(`"setTool.mode" must be allow, ask, deny or null`)
+    }
+    setToolOverride(name, mode as ToolMode | null, targetRoot)
+  }
   return snapshot(effectiveRoot)
 }
 

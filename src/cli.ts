@@ -1,7 +1,20 @@
 import path from "node:path"
 import pkg from "../package.json" with { type: "json" }
 import { runHelperServer } from "./helper.ts"
-import { addEntries, configFile, forgetEntries, loadPolicy, overridesFile, projectOverridesFile, readLog, setOverride } from "./network.ts"
+import {
+  addDirEntries,
+  addEntries,
+  configFile,
+  forgetDirEntries,
+  forgetEntries,
+  loadPolicy,
+  overridesFile,
+  projectOverridesFile,
+  readLog,
+  setOverride,
+  setToolOverride,
+  type ToolMode,
+} from "./network.ts"
 import { CorralError } from "./sandbox.ts"
 import { runShellWrap } from "./shell-wrapper.ts"
 import { runWebfetchWorker } from "./webfetch.ts"
@@ -11,20 +24,23 @@ const USAGE = `corral ${pkg.version}: run OpenCode's shell and file tools inside
 Usage:
   corral shell-wrap <shell args...>                run a shell inside nono (CORRAL_ROOT selects the project)
   corral helper --serve                            JSON-lines file helper (started by the plugin inside nono)
-  corral net [--project [dir]] show                the merged network policy and its files
-  corral net [--project [dir]] allow|deny <host>.. add to the overrides (moves the entry out of the other list)
-  corral net [--project [dir]] forget <host>...    remove from the overrides
+  corral net [--project [dir]] show                the merged policy and its files
+  corral net [--project [dir]] allow|deny <host>.. add to host overrides (moves the entry out of the other list)
+  corral net [--project [dir]] forget <host>...    remove hosts from overrides
   corral net [--project [dir]] unknown <allow|ask|deny|reset>
   corral net [--project [dir]] localhost <on|off|reset>
   corral net [--project [dir]] preset <name|none|reset>
-  corral net log [n]                               the last n network decisions (default 50)
+  corral net [--project [dir]] dir read|write <dir>...
+  corral net [--project [dir]] dir forget <dir>...
+  corral net [--project [dir]] tool <name> <allow|ask|deny|reset>
+  corral net log [n]                               the last n access decisions (default 50)
   corral version
 `
 
 function parseProjectFlag(argv: string[]): { project?: string; rest: string[] } {
   if (argv[0] !== "--project" && argv[0] !== "-p") return { rest: argv }
   const next = argv[1]
-  const subcommands = new Set(["show", "allow", "deny", "forget", "unknown", "preset", "localhost", "log"])
+  const subcommands = new Set(["show", "allow", "deny", "forget", "unknown", "preset", "localhost", "dir", "tool", "log"])
   if (!next || subcommands.has(next)) {
     const cwd = process.env.CORRAL_CWD || process.cwd()
     return { project: path.resolve(cwd), rest: argv.slice(1) }
@@ -69,12 +85,26 @@ function net(rawArgs: string[]): void {
       if (args[0] === "reset") return setOverride("localhost", null, project)
       if (args[0] !== "on" && args[0] !== "off") throw new CorralError("net localhost needs on, off or reset")
       return setOverride("localhost", args[0] === "on", project)
+    case "dir": {
+      const [action, ...dirs] = args
+      if (!dirs.length) throw new CorralError("net dir needs read|write|forget and at least one directory")
+      if (action === "read") return addDirEntries("readDirs", dirs, project)
+      if (action === "write") return addDirEntries("writeDirs", dirs, project)
+      if (action === "forget") return forgetDirEntries(dirs, project)
+      throw new CorralError(`unknown net dir action ${action ?? ""}`)
+    }
+    case "tool": {
+      const [name, mode] = args
+      if (!name || !mode) throw new CorralError("net tool needs <name> <allow|ask|deny|reset>")
+      return setToolOverride(name, mode === "reset" ? null : (mode as ToolMode), project)
+    }
     case "log": {
       const count = Number(args[0] ?? 50)
       if (!Number.isInteger(count) || count < 1) throw new CorralError("net log needs a positive count")
       for (const line of readLog(count)) {
         const e = JSON.parse(line)
-        console.log(`${e.time} ${e.decision} ${e.host}:${e.port} ${e.root}`)
+        const target = e.kind === "command" ? `${e.command}${e.args?.length > 1 ? " " + e.args.slice(1).join(" ") : ""}` : `${e.host}:${e.port}`
+        console.log(`${e.time} ${e.decision} ${target} ${e.root}`)
       }
       return
     }

@@ -3,7 +3,25 @@ import fs from "node:fs"
 import http from "node:http"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
-import { addEntries, configFile, forgetEntries, isConcreteHost, isLoopbackHost, loadPolicy, matchHost, nonoNetwork, overridesFile, projectOverridesFile, readLog, setOverride, startApprovalServer, type Policy } from "../src/network.ts"
+import {
+  addDirEntries,
+  addEntries,
+  configFile,
+  forgetDirEntries,
+  forgetEntries,
+  isConcreteHost,
+  isLoopbackHost,
+  loadPolicy,
+  matchHost,
+  nonoNetwork,
+  overridesFile,
+  projectOverridesFile,
+  readLog,
+  setOverride,
+  setToolOverride,
+  startApprovalServer,
+  type Policy,
+} from "../src/network.ts"
 import { CorralError } from "../src/sandbox.ts"
 
 // Short on purpose: the default temp dir would push socket paths over the 103 byte limit.
@@ -29,7 +47,17 @@ const writeJson = (file: string, value: unknown) => {
   fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value))
 }
 
-const policy = (extra: Partial<Policy> = {}): Policy => ({ preset: "developer", allow: [], deny: [], unknown: "allow", localhost: true, ...extra })
+const policy = (extra: Partial<Policy> = {}): Policy => ({
+  preset: "developer",
+  allow: [],
+  deny: [],
+  unknown: "allow",
+  localhost: true,
+  readDirs: [],
+  writeDirs: [],
+  tools: {},
+  ...extra,
+})
 
 describe("isConcreteHost", () => {
   test("accepts hostnames and IPs, refuses patterns and junk", () => {
@@ -46,37 +74,63 @@ describe("loadPolicy", () => {
   test("lists are unions (config first, deduped), scalars from the overrides win", () => {
     writeJson(configFile(), { preset: "minimal", allow: ["a.com", "b.com"], deny: ["x.com"], unknown: "deny", localhost: false })
     writeJson(overridesFile(), { allow: ["b.com", "c.com"], unknown: "ask" })
-    expect(loadPolicy()).toEqual({ preset: "minimal", allow: ["a.com", "b.com", "c.com"], deny: ["x.com"], unknown: "ask", localhost: false })
+    expect(loadPolicy()).toEqual(policy({ preset: "minimal", allow: ["a.com", "b.com", "c.com"], deny: ["x.com"], unknown: "ask", localhost: false }))
   })
 
   test("per-project overrides layer on top of global overrides and stay isolated per root", () => {
     const projA = path.join(scratch, "proj-a")
     const projB = path.join(scratch, "proj-b")
+    const extraRead = path.join(scratch, "shared-ro")
+    const extraWrite = path.join(scratch, "shared-rw")
+    fs.mkdirSync(extraRead, { recursive: true })
+    fs.mkdirSync(extraWrite, { recursive: true })
     writeJson(configFile(), { preset: "minimal", allow: ["cfg.com"] })
     writeJson(overridesFile(), { allow: ["global.com"], unknown: "deny", localhost: true })
     addEntries("allow", ["only-a.com"], false, projA)
     setOverride("localhost", false, projA)
     setOverride("unknown", "allow", projA)
+    addDirEntries("readDirs", [extraRead], projA)
+    addDirEntries("writeDirs", [extraWrite], projA)
+    setToolOverride("aws", "ask", projA)
+    setToolOverride("glab", "allow")
 
-    expect(loadPolicy(projA)).toEqual({
-      preset: "minimal",
-      allow: ["cfg.com", "global.com", "only-a.com"],
-      deny: [],
-      unknown: "allow",
-      localhost: false,
-    })
-    expect(loadPolicy(projB)).toEqual({
-      preset: "minimal",
-      allow: ["cfg.com", "global.com"],
-      deny: [],
-      unknown: "deny",
-      localhost: true,
-    })
+    expect(loadPolicy(projA)).toEqual(
+      policy({
+        preset: "minimal",
+        allow: ["cfg.com", "global.com", "only-a.com"],
+        deny: [],
+        unknown: "allow",
+        localhost: false,
+        readDirs: [extraRead],
+        writeDirs: [extraWrite],
+        tools: { glab: "allow", aws: "ask" },
+      }),
+    )
+    expect(loadPolicy(projB)).toEqual(
+      policy({
+        preset: "minimal",
+        allow: ["cfg.com", "global.com"],
+        deny: [],
+        unknown: "deny",
+        localhost: true,
+        tools: { glab: "allow" },
+      }),
+    )
     expect(fs.existsSync(projectOverridesFile(projA))).toBe(true)
 
     setOverride("localhost", null, projA)
     forgetEntries(["only-a.com"], projA)
-    expect(loadPolicy(projA)).toMatchObject({ localhost: true, allow: ["cfg.com", "global.com"] })
+    forgetDirEntries([extraRead, extraWrite], projA)
+    setToolOverride("aws", null, projA)
+    expect(loadPolicy(projA)).toMatchObject({ localhost: true, allow: ["cfg.com", "global.com"], readDirs: [], writeDirs: [], tools: { glab: "allow" } })
+  })
+
+  test("protected directories and invalid tool names are refused", () => {
+    expect(() => addDirEntries("readDirs", ["/"])).toThrow(CorralError)
+    expect(() => addDirEntries("writeDirs", [process.env.HOME!])).toThrow(CorralError)
+    expect(() => addDirEntries("readDirs", [path.join(process.env.HOME!, ".ssh")])).toThrow(CorralError)
+    expect(() => setToolOverride("bad name", "ask")).toThrow(CorralError)
+    expect(() => setToolOverride("session", "allow")).toThrow(CorralError)
   })
 
   test("a symlinked config file is followed", () => {
@@ -278,9 +332,9 @@ describe("approval server", () => {
     expect(fs.existsSync(server.socket)).toBe(false)
     const log = readLog(10).map((line) => JSON.parse(line))
     expect(log.map(({ time, ...rest }) => rest)).toEqual([
-      { root: "/proj", host: "a.invalid", port: 443, decision: "allow_session", mode: "allow" },
-      { root: "/proj", host: "b.invalid", port: 443, decision: "deny", mode: "deny" },
-      { root: "/proj", host: "c.invalid", port: 443, decision: "deny", mode: "ask" },
+      { kind: "network", root: "/proj", host: "a.invalid", port: 443, decision: "allow_session", mode: "allow" },
+      { kind: "network", root: "/proj", host: "b.invalid", port: 443, decision: "deny", mode: "deny" },
+      { kind: "network", root: "/proj", host: "c.invalid", port: 443, decision: "deny", mode: "ask" },
     ])
     expect(readLog(1)).toHaveLength(1)
   })

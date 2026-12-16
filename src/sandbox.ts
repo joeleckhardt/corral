@@ -345,24 +345,160 @@ export function buildOnePasswordCommandPolicies(signing: OnePasswordSigning): Re
   }
 }
 
+export interface ToolPreset {
+  name: string
+  description: string
+  fsRead: string[]
+  fsWrite?: string[]
+  keychainAccess?: "read" | "readwrite"
+  allowEnv?: string[]
+}
+
+export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
+  {
+    name: "aws",
+    description: "AWS CLI (~/.aws credentials & config)",
+    fsRead: ["$HOME/.aws"],
+    fsWrite: ["$HOME/.aws/sso/cache", "$HOME/.aws/cli/cache"],
+    allowEnv: ["AWS_*"],
+  },
+  {
+    name: "glab",
+    description: "GitLab CLI (~/.config/glab-cli & keychain)",
+    fsRead: ["$HOME/.config/glab-cli"],
+    keychainAccess: "read",
+    allowEnv: ["GITLAB_*", "GLAB_*"],
+  },
+  {
+    name: "gh",
+    description: "GitHub CLI (~/.config/gh & keychain)",
+    fsRead: ["$HOME/.config/gh"],
+    keychainAccess: "read",
+    allowEnv: ["GH_*", "GITHUB_*"],
+  },
+  {
+    name: "kubectl",
+    description: "Kubernetes CLI (~/.kube config & contexts)",
+    fsRead: ["$HOME/.kube"],
+    fsWrite: ["$HOME/.kube/cache"],
+    allowEnv: ["KUBECONFIG", "KUBECTL_*"],
+  },
+  {
+    name: "terraform",
+    description: "Terraform CLI (~/.terraform.d & ~/.aws)",
+    fsRead: ["$HOME/.terraform.d", "$HOME/.aws"],
+    allowEnv: ["TF_*", "AWS_*"],
+  },
+]
+
+const PRESET_BY_NAME = new Map(BUILTIN_TOOL_PRESETS.map((preset) => [preset.name, preset]))
+
+function expandExistingDirs(patterns: readonly string[], home = os.homedir()): string[] {
+  const out: string[] = []
+  for (const raw of patterns) {
+    const resolved = raw.replace(/^\$HOME\b/, home)
+    const real = realpathIfExists(resolved)
+    if (!real || UNSAFE_PATH.test(real)) continue
+    try {
+      if (fs.statSync(real).isDirectory()) out.push(real)
+    } catch {}
+  }
+  return [...new Set(out)]
+}
+
+/**
+ * Builds nono `command_policies` combining optional 1Password signing with configured CLI tool policies.
+ * Tools configured as `allow`, `ask`, or `deny` are mediated in their own sub-sandbox so credentials
+ * stay isolated from the agent shell.
+ */
+export function buildCommandPolicies(input: {
+  root: string
+  signing?: OnePasswordSigning
+  tools?: Record<string, "allow" | "ask" | "deny">
+  approvalSocket?: string
+  readDirs?: string[]
+  writeDirs?: string[]
+  home?: string
+}): Record<string, unknown> | undefined {
+  const commands: Record<string, unknown> = {}
+  const home = input.home ?? os.homedir()
+
+  if (input.signing) {
+    const op = buildOnePasswordCommandPolicies(input.signing)
+    Object.assign(commands, (op as { commands: Record<string, unknown> }).commands)
+  }
+
+  let needsApprovalBackend = false
+  for (const [name, mode] of Object.entries(input.tools ?? {})) {
+    if (name === "op-ssh-sign") continue
+    const found = which(name)
+    if (!found) continue
+    const executable = realpathIfExists(found) ?? found
+    if (UNSAFE_PATH.test(executable) || !isRegularExecutable(executable)) continue
+    // nono rejects mediated executables that live inside a writable path of the session sandbox.
+    if (executable === input.root || executable.startsWith(input.root + path.sep)) continue
+
+    const preset = PRESET_BY_NAME.get(name)
+    const fsRead = [".", "/tmp", "$TMPDIR", ...(input.readDirs ?? []), ...expandExistingDirs(preset?.fsRead ?? [], home)]
+    const fsWrite = [".", "/tmp", "$TMPDIR", ...(input.writeDirs ?? []), ...expandExistingDirs(preset?.fsWrite ?? [], home)]
+    const sandbox: Record<string, unknown> = {
+      fs_read: [...new Set(fsRead)],
+      fs_write: [...new Set(fsWrite)],
+      network: { allow_all: true },
+    }
+    if (preset?.keychainAccess) sandbox.keychain_access = preset.keychainAccess
+    if (preset?.allowEnv?.length) sandbox.environment = { allow_vars: ["*", ...preset.allowEnv] }
+
+    const decision = mode === "allow" ? "allow" : mode === "ask" && input.approvalSocket ? "approve" : "deny"
+    if (decision === "approve") needsApprovalBackend = true
+
+    commands[name] = {
+      executable,
+      from: {
+        session: {
+          sandbox,
+          invocation_policy: {
+            default: decision,
+          },
+        },
+      },
+    }
+  }
+
+  if (!Object.keys(commands).length) return undefined
+  const result: Record<string, unknown> = { commands }
+  if (needsApprovalBackend && input.approvalSocket) {
+    result.approval_backends = {
+      corral: { type: "webhook", url: `unix://${input.approvalSocket}`, timeout_secs: 120 },
+    }
+    result.approval_defaults = { backend: "corral" }
+  }
+  return result
+}
+
 /** Writes the per-root nono profile (content-addressed, so concurrent writers agree) and returns its path. */
 export function writeRuntimeProfile(
   root: string,
   gitCommonDir: string | null,
   network: Record<string, unknown>,
   commandPolicies?: Record<string, unknown>,
+  extraDirs?: { readDirs?: string[]; writeDirs?: string[] },
 ): string {
   const dir = profileDir()
+  const extraRead = (extraDirs?.readDirs ?? []).filter((p) => !UNSAFE_PATH.test(p))
+  const extraWrite = (extraDirs?.writeDirs ?? []).filter((p) => !UNSAFE_PATH.test(p))
+  const filesystem: Record<string, unknown> = {
+    read: [...new Set(["$HOME/.config/git", packageRoot, ...extraRead])],
+    read_file: ["$HOME/.gitconfig.local"],
+  }
+  if (extraWrite.length) filesystem.allow = [...new Set(extraWrite)]
   const profile: Record<string, unknown> = {
     extends: "default",
     meta: { name: "corral-runtime", description: "Corral per-root runtime sandbox profile" },
     groups: {
       include: ["node_runtime", "mise_manager", "nix_runtime", "git_config", "homebrew_macos"],
     },
-    filesystem: {
-      read: ["$HOME/.config/git", packageRoot],
-      read_file: ["$HOME/.gitconfig.local"],
-    },
+    filesystem,
     workdir: { access: "none" },
     network,
     unsafe_macos_seatbelt_rules: buildSeatbeltRules(root, gitCommonDir, dir),
@@ -436,9 +572,11 @@ export function buildNonoCommand(input: {
   command: string
   args?: string[]
   readFiles?: string[]
+  readDirs?: string[]
+  writeDirs?: string[]
   /** The profile's `network` section. */
   network: Record<string, unknown>
-  /** Optional `command_policies` section (e.g. mediated 1Password signing). */
+  /** Optional `command_policies` section (e.g. mediated 1Password signing or CLI tools). */
   commandPolicies?: Record<string, unknown>
   options?: SandboxOptions
 }): NonoCommand {
@@ -447,7 +585,10 @@ export function buildNonoCommand(input: {
   const bin = findNono(options)
   const root = validateRoot(input.root, options)
   const gitCommonDir = resolveGitCommonDir(root)
-  const profilePath = writeRuntimeProfile(root, gitCommonDir, input.network, input.commandPolicies)
+  const profilePath = writeRuntimeProfile(root, gitCommonDir, input.network, input.commandPolicies, {
+    readDirs: input.readDirs,
+    writeDirs: input.writeDirs,
+  })
   return {
     bin,
     profilePath,

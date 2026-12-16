@@ -120,13 +120,14 @@ Policy is loaded from optional JSON files (all fields optional):
 
 ### Managing from Desktop
 
-In **Settings → Corral** (when corral is loaded globally):
+In **Settings → Corral** (when corral is loaded globally), the page is split into four tabs so it stays uncluttered:
 
-- Switch scope between **This project** (overrides for the current project, inheriting global values by default) and **Global**.
-- Change `preset`, `unknown` ("Other hosts"), and `localhost`.
-- Add or remove allowed and denied host patterns (entries are labeled with their source: `from config`, `global`, `project`).
-- Inspect the last 50 network decisions and click **Allow** or **Deny** on any concrete host.
-- When **Other hosts** is set to **Ask**, reaching an unknown host opens an approval dialog in every Desktop window (and sends a system notification if the app is in the background) with choices: **Deny**, **Allow once**, **Allow for this command**, **Allow for this project**, **Always allow**, and **Always deny**.
+- **Network:** switch scope between **This project** and **Global**, configure `preset`, `unknown` ("Other hosts"), `localhost`, and allowed/denied host patterns (`from config`, `global`, `project`).
+- **Directories:** add extra read-only or read-write directories per project or globally (with a native folder picker in Desktop). Changes apply immediately on the next tool call and restart the file helper automatically.
+- **CLI Tools:** mediate CLI tools (`aws`, `glab`, `gh`, `kubectl`, `terraform`, or any custom executable on `PATH`) in their own nono sub-sandbox with **Allow**, **Ask**, or **Deny** (globally or per project). Credentials (e.g. `~/.aws`, `~/.config/glab-cli`, macOS keychain) stay inaccessible to the agent shell and are only granted inside the mediated tool's sub-sandbox.
+- **Access Log:** filterable history of recent network and CLI tool decisions with one-click **Allow** / **Deny** buttons.
+
+When **Other hosts** or a mediated **CLI tool** is set to **Ask**, reaching an unknown host or invoking that tool opens an approval dialog in every Desktop window (and sends a system notification if the app is in the background) with choices: **Deny**, **Allow once**, **Allow for this command**, **Allow for this project**, **Always allow**, and **Always deny**.
 
 All UI edits write to `~/.local/state/corral/network.json` (global) or `~/.local/state/corral/projects/<hash>.json` (per project), the same files `corral net` uses. The plugin's RPC requires the OpenCode server password, which sandboxed processes do not have, so the agent cannot answer its own prompts or modify policy.
 
@@ -140,11 +141,18 @@ bin/corral net forget pastebin.com
 bin/corral net unknown ask          # allow | ask | deny | reset
 bin/corral net localhost off        # on | off | reset
 bin/corral net preset minimal       # none | minimal | developer | claude-code | codex | opencode | enterprise | reset
+bin/corral net dir read ~/work/shared
+bin/corral net dir write ~/work/scratch
+bin/corral net dir forget ~/work/shared
+bin/corral net tool aws ask         # allow | ask | deny | reset
+bin/corral net tool glab allow
 bin/corral net log 20
 
 # Per-project overrides (defaults to current directory if no path is given):
 bin/corral net --project allow api.linear.app
 bin/corral net --project /path/to/repo localhost off
+bin/corral net --project dir read ~/work/shared
+bin/corral net --project tool aws ask
 bin/corral net --project localhost reset
 ```
 

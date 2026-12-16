@@ -167,7 +167,16 @@ describe("opencode serve + corral", () => {
     const { output } = await api<{ output: any }>("POST", "/api/rpc/corral/policy", { input: {} })
     expect(output.configFile).toBe(path.join(state, "config/corral/network.json"))
     expect(output.overridesFile).toBe(path.join(state, "state/corral/network.json"))
-    expect(output.merged).toEqual({ preset: "developer", allow: [], deny: [], unknown: "allow", localhost: true })
+    expect(output.merged).toEqual({
+      preset: "developer",
+      allow: [],
+      deny: [],
+      unknown: "allow",
+      localhost: true,
+      readDirs: [],
+      writeDirs: [],
+      tools: {},
+    })
   })
 
   test("an invalid update reaches the client as an error with the validation message", async () => {

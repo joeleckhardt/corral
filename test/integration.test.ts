@@ -4,7 +4,17 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { HelperClient } from "../src/helper-client.ts"
-import { addEntries, configFile, readLog, setOverride, startApprovalServer, type ApprovalServer } from "../src/network.ts"
+import {
+  addDirEntries,
+  addEntries,
+  configFile,
+  forgetDirEntries,
+  readLog,
+  setOverride,
+  setToolOverride,
+  startApprovalServer,
+  type ApprovalServer,
+} from "../src/network.ts"
 import { detectOnePasswordSigning } from "../src/sandbox.ts"
 import type { PingResult } from "../src/types.ts"
 import { runSandboxedWebfetch } from "../src/webfetch.ts"
@@ -918,6 +928,77 @@ describe("shell wrapper", () => {
         expect(logged().slice(before)).toContainEqual(expect.objectContaining({ host: "webfetch-denied.invalid", decision: "deny", mode: "deny" }))
       } finally {
         await server.stop(true)
+      }
+    })
+
+    test("extra readDirs/writeDirs grant access in shell and auto-restart the file helper", async () => {
+      const extraRo = projectsTemp(".corral-ro-")
+      const extraRw = projectsTemp(".corral-rw-")
+      fs.writeFileSync(path.join(extraRo, "info.txt"), "readonly-data\n")
+      fs.writeFileSync(path.join(extraRw, "edit.txt"), "before\n")
+      const localHelper = new HelperClient(root)
+      try {
+        await expect(localHelper.call("read", { root, path: path.join(extraRo, "info.txt") })).rejects.toThrow(/Sandbox denied/)
+        const pidBefore = localHelper.pid
+
+        addDirEntries("readDirs", [extraRo], root)
+        addDirEntries("writeDirs", [extraRw], root)
+
+        expect((await runAsync(`cat ${path.join(extraRo, "info.txt")}`)).stdout).toBe("readonly-data\n")
+        expect((await runAsync(`echo bad >> ${path.join(extraRo, "info.txt")}`)).stderr).toContain("Operation not permitted")
+        expect((await runAsync(`echo after > ${path.join(extraRw, "edit.txt")} && cat ${path.join(extraRw, "edit.txt")}`)).stdout).toBe("after\n")
+
+        // HelperClient detects the changed profile and restarts automatically.
+        const readRes = await localHelper.call<any>("read", { root, path: path.join(extraRo, "info.txt") })
+        expect(readRes.content).toBe("readonly-data\n")
+        expect(localHelper.pid).not.toBe(pidBefore)
+      } finally {
+        forgetDirEntries([extraRo, extraRw], root)
+        await localHelper.dispose()
+        fs.rmSync(extraRo, { recursive: true, force: true })
+        fs.rmSync(extraRw, { recursive: true, force: true })
+      }
+    })
+
+    test("CLI tool mediation supports ask (allow/deny via approval server) and deny", async () => {
+      const asked: Array<{ command?: string; args?: string[] }> = []
+      let nextAnswer: "allow_once" | "deny" = "allow_once"
+      const cmdApproval = await startApprovalServer({
+        root,
+        ask: async (req) => {
+          asked.push({ command: req.command, args: req.args })
+          return nextAnswer
+        },
+      })
+      const runWith = (command: string) =>
+        new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+          const child = spawn(shell, ["-c", command], {
+            cwd: root,
+            env: { ...baseEnv, CORRAL_ROOT: root, CORRAL_APPROVAL_SOCKET: cmdApproval.socket },
+          })
+          let stdout = ""
+          let stderr = ""
+          child.stdout.on("data", (chunk) => (stdout += chunk))
+          child.stderr.on("data", (chunk) => (stderr += chunk))
+          child.on("close", (status) => resolve({ status, stdout, stderr }))
+        })
+      try {
+        setToolOverride("uname", "ask", root)
+        const allowed = await runWith("uname -s")
+        expect(allowed.status).toBe(0)
+        expect(allowed.stdout.trim()).toBe("Darwin")
+        expect(asked[0]).toMatchObject({ command: "uname", args: ["uname", "-s"] })
+
+        nextAnswer = "deny"
+        const denied = await runWith("uname -s")
+        expect(denied.status).not.toBe(0)
+
+        setToolOverride("uname", "deny", root)
+        const hardDenied = await runWith("uname -s")
+        expect(hardDenied.status).not.toBe(0)
+      } finally {
+        setToolOverride("uname", null, root)
+        await cmdApproval.close()
       }
     })
   })

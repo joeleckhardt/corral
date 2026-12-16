@@ -4,8 +4,8 @@ import path from "node:path"
 import { loadPolicy, nonoNetwork } from "./network.ts"
 import {
   appendGitConfigEnv,
+  buildCommandPolicies,
   buildNonoCommand,
-  buildOnePasswordCommandPolicies,
   CorralError,
   detectOnePasswordSigning,
   scrubEnv,
@@ -49,13 +49,24 @@ export function runShellWrap(args: string[]): void {
   let signing
   try {
     if (!env.CORRAL_ROOT) throw new CorralError("CORRAL_ROOT is not set; refusing to run unsandboxed")
+    const policy = loadPolicy(env.CORRAL_ROOT)
     signing = detectOnePasswordSigning()
+    const commandPolicies = buildCommandPolicies({
+      root: env.CORRAL_ROOT,
+      signing,
+      tools: policy.tools,
+      approvalSocket: env.CORRAL_APPROVAL_SOCKET,
+      readDirs: policy.readDirs,
+      writeDirs: policy.writeDirs,
+    })
     nono = buildNonoCommand({
       root: env.CORRAL_ROOT,
       command: resolveRealShell(env.CORRAL_REAL_SHELL),
       args,
-      network: nonoNetwork(loadPolicy(env.CORRAL_ROOT), env.CORRAL_APPROVAL_SOCKET),
-      commandPolicies: signing ? buildOnePasswordCommandPolicies(signing) : undefined,
+      readDirs: policy.readDirs,
+      writeDirs: policy.writeDirs,
+      network: nonoNetwork(policy, env.CORRAL_APPROVAL_SOCKET),
+      commandPolicies,
       options,
     })
     cwd = resolveCwd(nono.root, env.CORRAL_CWD ?? process.cwd())

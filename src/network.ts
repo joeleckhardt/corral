@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
 import { isIP } from "node:net"
+import os from "node:os"
 import path from "node:path"
 import { isConcreteHost } from "./host.ts"
 import { CorralError } from "./sandbox.ts"
@@ -14,12 +15,17 @@ const MAX_SOCKET_PATH = 103
 const TIMEOUT_SECS = 120
 const LOOPBACK = ["localhost", "*.localhost", "127.0.0.1", "::1", "0.0.0.0"]
 
+export type ToolMode = "allow" | "ask" | "deny"
+
 export interface Policy {
   preset: string
   allow: string[]
   deny: string[]
   unknown: "allow" | "ask" | "deny"
   localhost: boolean
+  readDirs: string[]
+  writeDirs: string[]
+  tools: Record<string, ToolMode>
 }
 
 export type Overrides = Partial<Policy>
@@ -93,13 +99,95 @@ export function refusedBy(policy: Policy, host: string): "deny_list" | "localhos
   if (!policy.localhost && isLoopbackHost(host)) return "localhost"
 }
 
+const TOOL_NAME = /^[a-z0-9][a-z0-9._+-]*$/i
+const UNSAFE_DIR_CHAR = /["\\\x00-\x1f]/
+
+export function isValidToolName(name: string): boolean {
+  return name.length > 0 && name.length <= 64 && name !== "." && name !== ".." && name !== "session" && TOOL_NAME.test(name)
+}
+
+export function normalizeExtraDir(raw: string): string {
+  const expanded = raw === "~" ? os.homedir() : raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw
+  if (!path.isAbsolute(expanded)) throw new CorralError(`directory must be an absolute path: ${raw}`)
+  if (UNSAFE_DIR_CHAR.test(expanded)) throw new CorralError(`directory contains unsupported characters: ${raw}`)
+  const resolved = path.resolve(expanded)
+  const home = (() => {
+    try {
+      return fs.realpathSync(os.homedir())
+    } catch {
+      return os.homedir()
+    }
+  })()
+  const real = (() => {
+    try {
+      return fs.realpathSync(resolved)
+    } catch {
+      return resolved
+    }
+  })()
+  if (real === path.parse(real).root || real === home || home.startsWith(real + path.sep)) {
+    throw new CorralError(`refusing to grant ${raw}: it is /, your home directory, or a parent of your home directory`)
+  }
+  const forbidden = [
+    path.join(home, ".ssh"),
+    path.join(home, ".gnupg"),
+    path.join(home, ".aws"),
+    path.join(home, ".config/op"),
+    configDir(),
+    stateDir(),
+  ]
+  for (const deny of forbidden) {
+    const denyReal = (() => {
+      try {
+        return fs.realpathSync(deny)
+      } catch {
+        return deny
+      }
+    })()
+    if (real === denyReal || real.startsWith(denyReal + path.sep)) {
+      throw new CorralError(`refusing to grant protected directory: ${raw}`)
+    }
+  }
+  return real
+}
+
+function dirEntries(file: string, key: string, value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    throw new CorralError(`${file}: "${key}" must be an array of directory paths`)
+  }
+  return value.map((item) => {
+    try {
+      return normalizeExtraDir(item)
+    } catch (error) {
+      throw new CorralError(`${file}: "${key}": ${(error as Error).message}`)
+    }
+  })
+}
+
+function toolEntries(file: string, value: unknown): Record<string, ToolMode> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new CorralError(`${file}: "tools" must be an object mapping tool names to allow, ask or deny`)
+  }
+  const out: Record<string, ToolMode> = {}
+  for (const [name, mode] of Object.entries(value as Record<string, unknown>)) {
+    if (!isValidToolName(name)) throw new CorralError(`${file}: invalid tool name "${name}"`)
+    if (typeof mode !== "string" || !UNKNOWN.includes(mode)) {
+      throw new CorralError(`${file}: tools["${name}"] must be one of ${UNKNOWN.join(", ")}`)
+    }
+    out[name] = mode as ToolMode
+  }
+  return out
+}
+
 /** Throws a CorralError naming `file` for anything that is not a valid policy file. */
 function validate(file: string, value: unknown): Overrides {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new CorralError(`${file}: expected a JSON object`)
   const raw = value as Record<string, unknown>
   const result: Overrides = {}
   for (const key of Object.keys(raw)) {
-    if (!["preset", "allow", "deny", "unknown", "localhost"].includes(key)) throw new CorralError(`${file}: unknown key "${key}"`)
+    if (!["preset", "allow", "deny", "unknown", "localhost", "readDirs", "writeDirs", "tools"].includes(key)) {
+      throw new CorralError(`${file}: unknown key "${key}"`)
+    }
   }
   if (raw.preset !== undefined) {
     if (typeof raw.preset !== "string" || !PRESETS.includes(raw.preset)) throw new CorralError(`${file}: "preset" must be one of ${PRESETS.join(", ")}`)
@@ -115,6 +203,9 @@ function validate(file: string, value: unknown): Overrides {
     if (typeof raw.localhost !== "boolean") throw new CorralError(`${file}: "localhost" must be true or false`)
     result.localhost = raw.localhost
   }
+  if (raw.readDirs !== undefined) result.readDirs = dirEntries(file, "readDirs", raw.readDirs)
+  if (raw.writeDirs !== undefined) result.writeDirs = dirEntries(file, "writeDirs", raw.writeDirs)
+  if (raw.tools !== undefined) result.tools = toolEntries(file, raw.tools)
   return result
 }
 
@@ -170,6 +261,9 @@ export function loadPolicy(root?: string): Policy {
     deny: union(config.deny, overrides.deny, project.deny),
     unknown: project.unknown ?? overrides.unknown ?? config.unknown ?? "allow",
     localhost: project.localhost ?? overrides.localhost ?? config.localhost ?? true,
+    readDirs: union(config.readDirs, overrides.readDirs, project.readDirs),
+    writeDirs: union(config.writeDirs, overrides.writeDirs, project.writeDirs),
+    tools: { ...(config.tools ?? {}), ...(overrides.tools ?? {}), ...(project.tools ?? {}) },
   }
 }
 
@@ -195,9 +289,12 @@ export function nonoNetwork(policy: Policy, socket?: string): Record<string, unk
 
 export type AskResult = "allow_once" | "allow_session" | "deny" | undefined
 export interface AskRequest {
+  kind: "network" | "command"
   root: string
-  host: string
-  port: number
+  host?: string
+  port?: number
+  command?: string
+  args?: string[]
   /** Aborts when nono stopped waiting for the answer. */
   signal?: AbortSignal
 }
@@ -207,7 +304,16 @@ export interface ApprovalServer {
   close(): Promise<void>
 }
 
-export function appendLog(entry: { root: string; host: string; port: number; decision: string; mode: string }): void {
+export function appendLog(entry: {
+  kind?: "network" | "command"
+  root: string
+  host?: string
+  port?: number
+  command?: string
+  args?: string[]
+  decision: string
+  mode: string
+}): void {
   fs.mkdirSync(stateDir(), { recursive: true, mode: 0o700 })
   fs.appendFileSync(logFile(), JSON.stringify({ time: new Date().toISOString(), ...entry }) + "\n", { mode: 0o600 })
 }
@@ -242,7 +348,34 @@ export async function startApprovalServer(input: { root: string; ask?: (request:
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
 
   const decide = async (request: any, signal: AbortSignal): Promise<string> => {
-    const { host, port } = request?.request ?? {}
+    const req = request?.request ?? {}
+    if (req.capability_type === "command" || typeof req.command === "string") {
+      const command = req.command
+      const args = Array.isArray(req.args) && req.args.every((item: unknown) => typeof item === "string") ? (req.args as string[]) : []
+      if (typeof command !== "string" || !isValidToolName(command)) return "deny"
+      let mode = "deny"
+      let decision = "deny"
+      try {
+        const policy = loadPolicy(input.root)
+        const configured = policy.tools[command]
+        if (configured === "allow") {
+          mode = "allow"
+          decision = "allow_session"
+        } else if (configured === "ask") {
+          mode = "ask"
+          const answer = await input.ask?.({ kind: "command", root: input.root, command, args, signal })
+          decision = answer === "allow_once" ? "allow" : (answer ?? "deny")
+        } else {
+          mode = "deny"
+        }
+      } catch {}
+      try {
+        appendLog({ kind: "command", root: input.root, command, args, decision, mode })
+      } catch {}
+      return decision
+    }
+
+    const { host, port } = req
     if (typeof host !== "string" || host === "" || typeof port !== "number") return "deny"
     let mode = "deny"
     let decision = "deny"
@@ -257,13 +390,13 @@ export async function startApprovalServer(input: { root: string; ask?: (request:
         mode = policy.unknown
         if (mode === "allow") decision = "allow_session"
         else if (mode === "ask") {
-          const answer = await input.ask?.({ root: input.root, host, port, signal })
+          const answer = await input.ask?.({ kind: "network", root: input.root, host, port, signal })
           decision = answer === "allow_once" ? "allow" : (answer ?? "deny")
         }
       }
     } catch {}
     try {
-      appendLog({ root: input.root, host, port, decision, mode })
+      appendLog({ kind: "network", root: input.root, host, port, decision, mode })
     } catch {}
     return decision
   }
@@ -340,5 +473,41 @@ export function setOverride(key: "preset" | "unknown" | "localhost", value: stri
   updateOverrides((overrides) => {
     if (value === null) delete (overrides as Record<string, unknown>)[key]
     else (overrides as Record<string, unknown>)[key] = value
+  }, root)
+}
+
+export function addDirEntries(list: "readDirs" | "writeDirs", dirs: string[], root?: string): void {
+  const other = list === "readDirs" ? "writeDirs" : "readDirs"
+  const normalized = dirs.map(normalizeExtraDir)
+  updateOverrides((overrides) => {
+    overrides[list] = union(overrides[list], normalized)
+    if (overrides[other]) overrides[other] = overrides[other].filter((item) => !normalized.includes(item))
+  }, root)
+}
+
+export function forgetDirEntries(dirs: string[], root?: string): void {
+  const normalized = dirs.map((d) => {
+    try {
+      return normalizeExtraDir(d)
+    } catch {
+      return d
+    }
+  })
+  updateOverrides((overrides) => {
+    for (const list of ["readDirs", "writeDirs"] as const) {
+      if (overrides[list]) overrides[list] = overrides[list].filter((item) => !normalized.includes(item) && !dirs.includes(item))
+    }
+  }, root)
+}
+
+export function setToolOverride(name: string, mode: ToolMode | null, root?: string): void {
+  if (!isValidToolName(name)) throw new CorralError(`invalid tool name "${name}"`)
+  if (mode !== null && !UNKNOWN.includes(mode)) throw new CorralError(`tool mode must be one of ${UNKNOWN.join(", ")}`)
+  updateOverrides((overrides) => {
+    const next = { ...(overrides.tools ?? {}) }
+    if (mode === null) delete next[name]
+    else next[name] = mode
+    if (Object.keys(next).length) overrides.tools = next
+    else delete overrides.tools
   }, root)
 }
