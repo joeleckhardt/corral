@@ -617,6 +617,9 @@ describe("shell wrapper", () => {
 
   test("cannot read ~/.ssh or write outside the project", () => {
     expect(run(`ls ${home}/.ssh`).stderr).toContain("Operation not permitted")
+    expect(run(`ls ${home}/Library/Preferences`).stderr).toContain("Operation not permitted")
+    expect(run(`echo x > ${home}/.cache/.corral-probe`).stderr).toContain("Operation not permitted")
+    expect(run(`echo x > ${home}/Library/Caches/.corral-probe`).stderr).toContain("Operation not permitted")
     const out = run(`echo x > ${outside}/new.txt`)
     expect(out.stderr).toContain("Operation not permitted")
     expect(fs.existsSync(path.join(outside, "new.txt"))).toBe(false)

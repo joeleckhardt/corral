@@ -357,7 +357,7 @@ export function writeRuntimeProfile(
     extends: "default",
     meta: { name: "corral-runtime", description: "Corral per-root runtime sandbox profile" },
     groups: {
-      include: ["node_runtime", "mise_manager", "nix_runtime", "git_config", "user_caches_macos", "homebrew_macos"],
+      include: ["node_runtime", "mise_manager", "nix_runtime", "git_config", "homebrew_macos"],
     },
     filesystem: {
       read: ["$HOME/.config/git", packageRoot],

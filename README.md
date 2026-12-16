@@ -156,7 +156,7 @@ Changes take effect on the next command and for any new unknown hosts on running
 ## Known limitations
 
 - Only `shell`, `read`, `edit`, `write`, `patch`, `glob`, `grep`, and `webfetch` are sandboxed. `websearch`, MCP servers, LSP, formatters, and the Desktop terminal pane (PTYs) still run unsandboxed.
-- Nono's default profile allows writes to `$TMPDIR` and macOS user caches outside the project.
+- Nono's default profile allows writes to `$TMPDIR` outside the project.
 - Multi-file `patch` is not atomic: if the sandbox refuses a later file, earlier files remain modified.
 - OpenCode v2 has a cold-start race where the first shell command at a location can run before plugins finish loading, bypassing the sandbox until the plugin is active.
 - Replacing the shell with `corral-shell` affects OpenCode's shell detection after the hook; shell-specific syntax handling in Desktop is untested.
