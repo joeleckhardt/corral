@@ -316,8 +316,8 @@ function Settings(props: { ctx: Context; target?: string }) {
   const ToolsView = () => {
     const current = () => policy()
     const presets = () => current()?.toolPresets ?? []
-    const presetNames = () => new Set(presets().map((p) => p.name))
-    const customNames = () => {
+    const presetMap = () => new Map(presets().map((p) => [p.name, p]))
+    const configuredNames = () => {
       const c = current()
       if (!c) return []
       const names = new Set<string>([
@@ -325,7 +325,11 @@ function Settings(props: { ctx: Context; target?: string }) {
         ...Object.keys(c.overrides.tools ?? {}),
         ...Object.keys(c.projectOverrides?.tools ?? {}),
       ])
-      return [...names].filter((name) => !presetNames().has(name)).sort()
+      return [...names].sort()
+    }
+    const availablePresets = () => {
+      const configured = new Set(configuredNames())
+      return presets().filter((preset) => !configured.has(preset.name))
     }
     const globalModeOf = (name: string): ToolMode | undefined => current()?.overrides.tools?.[name] ?? current()?.config.tools?.[name]
     const valueOf = (name: string): string => {
@@ -340,7 +344,7 @@ function Settings(props: { ctx: Context; target?: string }) {
       return [
         isProject()
           ? { value: inheritValue, label: ctx.t("scope.inherit", { value: inheritedLabel }) }
-          : { value: defaultValue, label: ctx.t("tools.mode.default") },
+          : { value: defaultValue, label: ctx.t("tools.mode.remove") },
         ...TOOL_MODES.map((m) => ({ value: m, label: ctx.t(`tools.mode.${m}`) })),
       ]
     }
@@ -355,67 +359,74 @@ function Settings(props: { ctx: Context; target?: string }) {
     }
 
     return (
-      <>
-        <ctx.ui.SettingsSection title={ctx.t("tools.presetsTitle")}>
-          <For each={presets()}>
-            {(preset) => (
+      <ctx.ui.SettingsSection title={ctx.t("tools.title")}>
+        <ctx.ui.SettingsRow title={ctx.t("tools.addTitle")} description={ctx.t("tools.addDescription")}>
+          <div style={{ display: "flex", "flex-wrap": "wrap", "justify-content": "flex-end", gap: "8px", width: "22rem", "max-width": "100%" }}>
+            <div style={{ flex: "1 1 8rem", "min-width": "0" }}>
+              <ctx.ui.TextInput
+                label={ctx.t("tools.addTitle")}
+                placeholder="aws, glab, stripe…"
+                value={customTool()}
+                onInput={setCustomTool}
+                onSubmit={() => void addCustom()}
+              />
+            </div>
+            <ctx.ui.Select
+              label={ctx.t("tools.modeLabel")}
+              options={TOOL_MODES.map((m) => ({ value: m, label: ctx.t(`tools.mode.${m}`) }))}
+              value={customToolMode()}
+              onChange={(next) => setCustomToolMode(next as ToolMode)}
+            />
+            <ctx.ui.Button onClick={() => void addCustom()}>{ctx.t("host.addButton")}</ctx.ui.Button>
+          </div>
+        </ctx.ui.SettingsRow>
+        <Show when={availablePresets().length > 0}>
+          <ctx.ui.SettingsRow title={ctx.t("tools.quickAddTitle")} description={ctx.t("tools.quickAddDescription")}>
+            <div style={{ display: "flex", "flex-wrap": "wrap", "justify-content": "flex-end", gap: "6px" }}>
+              <For each={availablePresets()}>
+                {(preset) => (
+                  <ctx.ui.Button
+                    size="small"
+                    variant="ghost-muted"
+                    onClick={() => void setTool(preset.name, customToolMode())}
+                  >
+                    {`+ ${preset.name}`}
+                  </ctx.ui.Button>
+                )}
+              </For>
+            </div>
+          </ctx.ui.SettingsRow>
+        </Show>
+        <For each={configuredNames()} fallback={<ctx.ui.SettingsRow title={ctx.t("host.none")} />}>
+          {(name) => {
+            const preset = () => presetMap().get(name)
+            const desc = () => {
+              const parts: string[] = []
+              if (preset()) parts.push(preset()!.description)
+              const tags = sourceTags(
+                Boolean(current()?.config.tools?.[name]),
+                Boolean(current()?.overrides.tools?.[name]),
+                Boolean(current()?.projectOverrides?.tools?.[name]),
+              )
+              if (tags) parts.push(tags)
+              return parts.length ? parts.join(" · ") : undefined
+            }
+            return (
               <ctx.ui.SettingsRow
                 title={
                   <span>
-                    <code>{preset.name}</code>
-                    {!preset.installed ? ` · ${ctx.t("tools.notInstalled")}` : ""}
+                    <code>{name}</code>
+                    {preset() && !preset()!.installed ? ` · ${ctx.t("tools.notInstalled")}` : ""}
                   </span>
                 }
-                description={preset.description}
-              >
-                <ctx.ui.Select
-                  label={preset.name}
-                  options={optionsOf(preset.name)}
-                  value={valueOf(preset.name)}
-                  onChange={(next) => onChangeMode(preset.name, next)}
-                />
-              </ctx.ui.SettingsRow>
-            )}
-          </For>
-        </ctx.ui.SettingsSection>
-
-        <ctx.ui.SettingsSection title={ctx.t("tools.customTitle")}>
-          <ctx.ui.SettingsRow title={ctx.t("tools.addTitle")} description={ctx.t("tools.addDescription")}>
-            <div style={{ display: "flex", "flex-wrap": "wrap", "justify-content": "flex-end", gap: "8px", width: "22rem", "max-width": "100%" }}>
-              <div style={{ flex: "1 1 8rem", "min-width": "0" }}>
-                <ctx.ui.TextInput
-                  label={ctx.t("tools.addTitle")}
-                  placeholder="stripe"
-                  value={customTool()}
-                  onInput={setCustomTool}
-                  onSubmit={() => void addCustom()}
-                />
-              </div>
-              <ctx.ui.Select
-                label={ctx.t("tools.modeLabel")}
-                options={TOOL_MODES.map((m) => ({ value: m, label: ctx.t(`tools.mode.${m}`) }))}
-                value={customToolMode()}
-                onChange={(next) => setCustomToolMode(next as ToolMode)}
-              />
-              <ctx.ui.Button onClick={() => void addCustom()}>{ctx.t("host.addButton")}</ctx.ui.Button>
-            </div>
-          </ctx.ui.SettingsRow>
-          <For each={customNames()} fallback={<ctx.ui.SettingsRow title={ctx.t("host.none")} />}>
-            {(name) => (
-              <ctx.ui.SettingsRow
-                title={<code>{name}</code>}
-                description={sourceTags(
-                  Boolean(current()?.config.tools?.[name]),
-                  Boolean(current()?.overrides.tools?.[name]),
-                  Boolean(current()?.projectOverrides?.tools?.[name]),
-                )}
+                description={desc()}
               >
                 <ctx.ui.Select label={name} options={optionsOf(name)} value={valueOf(name)} onChange={(next) => onChangeMode(name, next)} />
               </ctx.ui.SettingsRow>
-            )}
-          </For>
-        </ctx.ui.SettingsSection>
-      </>
+            )
+          }}
+        </For>
+      </ctx.ui.SettingsSection>
     )
   }
 
@@ -690,13 +701,15 @@ export default Plugin.define({
       "dirs.readDescription": "Additional directories the sandbox may read (applied immediately on next tool call).",
       "dirs.writeTitle": "Extra writable directories",
       "dirs.writeDescription": "Additional directories the sandbox may read and write. Protected paths remain denied.",
-      "tools.presetsTitle": "Mediated CLI tools",
-      "tools.customTitle": "Custom CLI tools",
+      "tools.title": "CLI tools",
       "tools.addTitle": "Add tool",
-      "tools.addDescription": "Mediate any executable on PATH in its own sub-sandbox (Allow, Ask, or Deny).",
+      "tools.addDescription": "Mediate an executable on PATH in its own sub-sandbox (Allow, Ask, or Deny).",
+      "tools.quickAddTitle": "Presets",
+      "tools.quickAddDescription": "Add a preconfigured tool with its credential directories and macOS keychain access isolated to that tool.",
       "tools.modeLabel": "Mode",
       "tools.notInstalled": "not on PATH",
-      "tools.mode.default": "Not mediated (sandbox default)",
+      "tools.mode.default": "Not mediated",
+      "tools.mode.remove": "Remove",
       "tools.mode.allow": "Allow",
       "tools.mode.ask": "Ask",
       "tools.mode.deny": "Deny",
