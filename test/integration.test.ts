@@ -1001,5 +1001,16 @@ describe("shell wrapper", () => {
         await cmdApproval.close()
       }
     })
+
+    test("mediated CLI tools respect session deny_domain instead of bypassing the proxy", async () => {
+      try {
+        addEntries("deny", ["example.com"], false, root)
+        setToolOverride("curl", "allow", root)
+        const res = await runAsync('curl -s -m 5 -o /dev/null -w "%{http_code}" https://example.com')
+        expect(res.stdout).toBe("000")
+      } finally {
+        setToolOverride("curl", null, root)
+      }
+    })
   })
 })

@@ -36,6 +36,12 @@ export interface ToolPresetInfo {
   installed: boolean
 }
 
+export interface SandboxPathEntry {
+  path: string
+  access: "readwrite" | "readonly" | "denied"
+  reason: string
+}
+
 export interface PolicyResult {
   root?: string
   configFile: string
@@ -46,6 +52,7 @@ export interface PolicyResult {
   projectOverrides: PolicyFields
   merged: Required<PolicyFields>
   toolPresets?: ToolPresetInfo[]
+  sandboxPaths?: SandboxPathEntry[]
 }
 
 export interface LogEntry {

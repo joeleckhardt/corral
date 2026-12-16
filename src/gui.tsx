@@ -625,6 +625,18 @@ function Settings(props: { ctx: Context; target?: string }) {
               <Show when={tab() === "filesystem"}>
                 <DirList access="read" />
                 <DirList access="write" />
+                <ctx.ui.SettingsSection title={ctx.t("dirs.effectiveTitle")}>
+                  <For each={current().sandboxPaths ?? []}>
+                    {(entry) => (
+                      <ctx.ui.SettingsRow
+                        title={<code style={{ "word-break": "break-all" }}>{entry.path}</code>}
+                        description={entry.reason}
+                      >
+                        <code style={{ "font-size": "12px", opacity: "0.85" }}>{ctx.t(`dirs.access.${entry.access}`)}</code>
+                      </ctx.ui.SettingsRow>
+                    )}
+                  </For>
+                </ctx.ui.SettingsSection>
               </Show>
 
               <Show when={tab() === "tools"}>
@@ -701,6 +713,10 @@ export default Plugin.define({
       "dirs.readDescription": "Additional directories the sandbox may read (applied immediately on next tool call).",
       "dirs.writeTitle": "Extra writable directories",
       "dirs.writeDescription": "Additional directories the sandbox may read and write. Protected paths remain denied.",
+      "dirs.effectiveTitle": "Effective sandbox boundaries",
+      "dirs.access.readwrite": "read / write",
+      "dirs.access.readonly": "read-only",
+      "dirs.access.denied": "denied",
       "tools.title": "CLI tools",
       "tools.addTitle": "Add tool",
       "tools.addDescription": "Mediate an executable on PATH in its own sub-sandbox (Allow, Ask, or Deny).",

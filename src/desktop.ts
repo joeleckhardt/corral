@@ -21,7 +21,7 @@ import {
   type AskResult,
   type ToolMode,
 } from "./network.ts"
-import { BUILTIN_TOOL_PRESETS, CorralError, which } from "./sandbox.ts"
+import { BUILTIN_TOOL_PRESETS, CorralError, describeSandboxPaths, which } from "./sandbox.ts"
 import { DECISIONS, type AskEvent, type Decision, type LogEntry, type PolicyResult, type PolicyScope } from "./rpc.ts"
 
 export const ASK_TIMEOUT_MS = 60_000
@@ -127,20 +127,24 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
   return { ask, answer, close }
 }
 
-const snapshot = (root?: string): PolicyResult => ({
-  ...(root ? { root, projectOverridesFile: projectOverridesFile(root) } : {}),
-  configFile: configFile(),
-  overridesFile: overridesFile(),
-  config: readConfig(),
-  overrides: readOverrides(),
-  projectOverrides: root ? readProjectOverrides(root) : {},
-  merged: loadPolicy(root),
-  toolPresets: BUILTIN_TOOL_PRESETS.map((preset) => ({
-    name: preset.name,
-    description: preset.description,
-    installed: Boolean(which(preset.name)),
-  })),
-})
+const snapshot = (root?: string): PolicyResult => {
+  const merged = loadPolicy(root)
+  return {
+    ...(root ? { root, projectOverridesFile: projectOverridesFile(root) } : {}),
+    configFile: configFile(),
+    overridesFile: overridesFile(),
+    config: readConfig(),
+    overrides: readOverrides(),
+    projectOverrides: root ? readProjectOverrides(root) : {},
+    merged,
+    toolPresets: BUILTIN_TOOL_PRESETS.map((preset) => ({
+      name: preset.name,
+      description: preset.description,
+      installed: Boolean(which(preset.name)),
+    })),
+    sandboxPaths: describeSandboxPaths({ root, readDirs: merged.readDirs, writeDirs: merged.writeDirs }),
+  }
+}
 
 const record = (value: unknown): Record<string, unknown> => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new CorralError("expected an object")

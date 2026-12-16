@@ -352,6 +352,7 @@ export interface ToolPreset {
   fsWrite?: string[]
   keychainAccess?: "read" | "readwrite"
   allowEnv?: string[]
+  allowDomains?: string[]
 }
 
 export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
@@ -361,6 +362,7 @@ export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
     fsRead: ["$HOME/.aws"],
     fsWrite: ["$HOME/.aws/sso/cache", "$HOME/.aws/cli/cache"],
     allowEnv: ["AWS_*"],
+    allowDomains: ["*.amazonaws.com", "*.aws.amazon.com"],
   },
   {
     name: "glab",
@@ -368,6 +370,7 @@ export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
     fsRead: ["$HOME/.config/glab-cli"],
     keychainAccess: "read",
     allowEnv: ["GITLAB_*", "GLAB_*"],
+    allowDomains: ["gitlab.com", "*.gitlab.com"],
   },
   {
     name: "gh",
@@ -375,6 +378,7 @@ export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
     fsRead: ["$HOME/.config/gh"],
     keychainAccess: "read",
     allowEnv: ["GH_*", "GITHUB_*"],
+    allowDomains: ["github.com", "api.github.com", "*.githubusercontent.com"],
   },
   {
     name: "kubectl",
@@ -388,10 +392,80 @@ export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
     description: "Terraform CLI (~/.terraform.d & ~/.aws)",
     fsRead: ["$HOME/.terraform.d", "$HOME/.aws"],
     allowEnv: ["TF_*", "AWS_*"],
+    allowDomains: ["registry.terraform.io", "releases.hashicorp.com", "*.amazonaws.com"],
   },
 ]
 
 const PRESET_BY_NAME = new Map(BUILTIN_TOOL_PRESETS.map((preset) => [preset.name, preset]))
+
+export interface SandboxPathEntry {
+  path: string
+  access: "readwrite" | "readonly" | "denied"
+  reason: string
+}
+
+/** Summarizes the effective filesystem boundaries enforced for `root` (for display in the GUI/CLI). */
+export function describeSandboxPaths(input: {
+  root?: string
+  readDirs?: string[]
+  writeDirs?: string[]
+}): SandboxPathEntry[] {
+  const entries: SandboxPathEntry[] = []
+  const home = realpathIfExists(os.homedir()) ?? os.homedir()
+  const root = input.root ? (realpathIfExists(input.root) ?? input.root) : undefined
+
+  if (root) {
+    entries.push({ path: root, access: "readwrite", reason: "Project root" })
+    const common = (() => {
+      try {
+        return resolveGitCommonDir(root)
+      } catch {
+        return null
+      }
+    })()
+    if (common) {
+      entries.push({ path: common, access: "readwrite", reason: "Git worktree common dir" })
+    }
+  }
+
+  for (const dir of input.writeDirs ?? []) {
+    entries.push({ path: dir, access: "readwrite", reason: "Extra writable directory" })
+  }
+  entries.push({ path: "$TMPDIR (/tmp, /var/folders)", access: "readwrite", reason: "macOS temp directories (nono default)" })
+
+  for (const dir of input.readDirs ?? []) {
+    entries.push({ path: dir, access: "readonly", reason: "Extra read-only directory" })
+  }
+  entries.push({ path: `${home}/.config/git, ${home}/.gitconfig*`, access: "readonly", reason: "Git configuration" })
+  entries.push({ path: "/nix, /opt/homebrew, ~/.local/share/mise, ~/.nvm", access: "readonly", reason: "System & dev runtimes" })
+
+  // Protected paths inside the project root (always read-only even inside the writable root).
+  const prefix = root ? `${root}/` : "<project>/"
+  for (const [rel, reason] of [
+    [".git (directory itself)", "Cannot be renamed or replaced"],
+    [".git/hooks", "Protected against malicious git hooks"],
+    [".git/config, .git/config.worktree", "Protected against git config tampering"],
+    [".opencode", "Protected project OpenCode config/plugins"],
+    ["opencode.json*", "Protected project OpenCode config"],
+    [".envrc", "Protected direnv script"],
+  ] as const) {
+    entries.push({ path: `${prefix}${rel}`, access: "readonly", reason })
+  }
+  entries.push({ path: `${configDir()}, ${stateDir()}`, access: "readonly", reason: "Corral policy & state" })
+  entries.push({ path: packageRoot, access: "readonly", reason: "Corral installation" })
+
+  // Explicitly denied host paths.
+  for (const [p, reason] of [
+    [`${home}/.ssh, ${home}/.gnupg, ${home}/.aws, ${home}/.kube, ${home}/.config/op`, "Credentials (nono deny_credentials; only via mediated tools)"],
+    [`${home}/Library/Keychains`, "macOS Keychains (only via mediated tools with keychain_access)"],
+    [`${home}/Library/Preferences, ${home}/.cache, ${home}/Library/Caches`, "Host preferences & shared caches"],
+    ["Everything else under $HOME", "Default-deny outside granted directories"],
+  ] as const) {
+    entries.push({ path: p, access: "denied", reason })
+  }
+
+  return entries
+}
 
 function expandExistingDirs(patterns: readonly string[], home = os.homedir()): string[] {
   const out: string[] = []
@@ -418,10 +492,12 @@ export function buildCommandPolicies(input: {
   approvalSocket?: string
   readDirs?: string[]
   writeDirs?: string[]
+  networkPolicy?: { allow: string[]; unknown: "allow" | "ask" | "deny"; localhost: boolean }
   home?: string
 }): Record<string, unknown> | undefined {
   const commands: Record<string, unknown> = {}
   const home = input.home ?? os.homedir()
+  const runtimeReadDirs = expandExistingDirs(["/nix", "/opt/homebrew", "/usr/local", "$HOME/.nix-profile", "$HOME/.local/share/mise"], home)
 
   if (input.signing) {
     const op = buildOnePasswordCommandPolicies(input.signing)
@@ -439,13 +515,23 @@ export function buildCommandPolicies(input: {
     if (executable === input.root || executable.startsWith(input.root + path.sep)) continue
 
     const preset = PRESET_BY_NAME.get(name)
-    const fsRead = [".", "/tmp", "$TMPDIR", ...(input.readDirs ?? []), ...expandExistingDirs(preset?.fsRead ?? [], home)]
+    const fsRead = [".", "/tmp", "$TMPDIR", ...runtimeReadDirs, ...(input.readDirs ?? []), ...expandExistingDirs(preset?.fsRead ?? [], home)]
     const fsWrite = [".", "/tmp", "$TMPDIR", ...(input.writeDirs ?? []), ...expandExistingDirs(preset?.fsWrite ?? [], home)]
     const sandbox: Record<string, unknown> = {
       fs_read: [...new Set(fsRead)],
       fs_write: [...new Set(fsWrite)],
-      network: { allow_all: true },
     }
+
+    // Route mediated tool traffic through nono's proxy (never allow_all) so session deny_domain rules always apply.
+    // Domains are derived from the user's network policy plus any preset-specific service domains.
+    const domains = new Set<string>(input.networkPolicy?.allow ?? [])
+    for (const d of preset?.allowDomains ?? []) domains.add(d)
+    if (input.networkPolicy?.unknown === "allow" || (!preset?.allowDomains?.length && domains.size === 0)) {
+      domains.add("*")
+    }
+    const cmdNet: Record<string, unknown> = { allow_domain: [...domains] }
+    sandbox.network = cmdNet
+
     if (preset?.keychainAccess) sandbox.keychain_access = preset.keychainAccess
     if (preset?.allowEnv?.length) sandbox.environment = { allow_vars: ["*", ...preset.allowEnv] }
 

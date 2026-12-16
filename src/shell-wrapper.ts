@@ -58,6 +58,7 @@ export function runShellWrap(args: string[]): void {
       approvalSocket: env.CORRAL_APPROVAL_SOCKET,
       readDirs: policy.readDirs,
       writeDirs: policy.writeDirs,
+      networkPolicy: { allow: policy.allow, unknown: policy.unknown, localhost: policy.localhost },
     })
     nono = buildNonoCommand({
       root: env.CORRAL_ROOT,
