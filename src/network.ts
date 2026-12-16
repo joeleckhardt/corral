@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
 import { isIP } from "node:net"
@@ -27,6 +27,19 @@ export type Overrides = Partial<Policy>
 export const configFile = () => path.join(configDir(), POLICY_NAME)
 export const overridesFile = () => path.join(stateDir(), POLICY_NAME)
 export const logFile = () => path.join(stateDir(), "network-log.jsonl")
+
+function normalizeRoot(root: string): string {
+  try {
+    return fs.realpathSync(root)
+  } catch {
+    return path.resolve(root)
+  }
+}
+
+export function projectOverridesFile(root: string): string {
+  const hash = createHash("sha256").update(normalizeRoot(root)).digest("hex").slice(0, 16)
+  return path.join(stateDir(), "projects", `${hash}.json`)
+}
 
 export { isConcreteHost }
 
@@ -145,16 +158,18 @@ const union = (...lists: (string[] | undefined)[]) => [...new Set(lists.flatMap(
 
 export const readConfig = () => readPolicyFile(configFile())
 export const readOverrides = () => readPolicyFile(overridesFile())
+export const readProjectOverrides = (root: string) => readPolicyFile(projectOverridesFile(root))
 
-export function loadPolicy(): Policy {
+export function loadPolicy(root?: string): Policy {
   const config = readConfig()
   const overrides = readOverrides()
+  const project = root ? readProjectOverrides(root) : {}
   return {
-    preset: overrides.preset ?? config.preset ?? "developer",
-    allow: union(config.allow, overrides.allow),
-    deny: union(config.deny, overrides.deny),
-    unknown: overrides.unknown ?? config.unknown ?? "allow",
-    localhost: overrides.localhost ?? config.localhost ?? true,
+    preset: project.preset ?? overrides.preset ?? config.preset ?? "developer",
+    allow: union(config.allow, overrides.allow, project.allow),
+    deny: union(config.deny, overrides.deny, project.deny),
+    unknown: project.unknown ?? overrides.unknown ?? config.unknown ?? "allow",
+    localhost: project.localhost ?? overrides.localhost ?? config.localhost ?? true,
   }
 }
 
@@ -232,7 +247,7 @@ export async function startApprovalServer(input: { root: string; ask?: (request:
     let mode = "deny"
     let decision = "deny"
     try {
-      const policy = loadPolicy()
+      const policy = loadPolicy(input.root)
       const refused = isConcreteHost(host) ? refusedBy(policy, host) : "invalid"
       if (refused) mode = refused
       else if (policy.allow.some((pattern) => matchHost(pattern, host))) {
@@ -287,14 +302,14 @@ export async function startApprovalServer(input: { root: string; ask?: (request:
   }
 }
 
-function updateOverrides(edit: (overrides: Overrides) => void): void {
-  const file = overridesFile()
+function updateOverrides(edit: (overrides: Overrides) => void, root?: string): void {
+  const file = root ? projectOverridesFile(root) : overridesFile()
   const overrides = readPolicyFile(file)
   edit(overrides)
   validate(file, overrides)
   const text = JSON.stringify(overrides, null, 2) + "\n"
   if (Buffer.byteLength(text) > MAX_FILE) throw new CorralError(`${file} would be larger than ${MAX_FILE} bytes`)
-  fs.mkdirSync(stateDir(), { recursive: true, mode: 0o700 })
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`
   try {
     fs.writeFileSync(tmp, text, { mode: 0o600 })
@@ -305,23 +320,25 @@ function updateOverrides(edit: (overrides: Overrides) => void): void {
 }
 
 /** Adds `items` to one list in the overrides and removes them from the other, unless `keepOther`. */
-export function addEntries(list: "allow" | "deny", items: string[], keepOther = false): void {
+export function addEntries(list: "allow" | "deny", items: string[], keepOther = false, root?: string): void {
   const other = list === "allow" ? "deny" : "allow"
+  const file = root ? projectOverridesFile(root) : overridesFile()
   updateOverrides((overrides) => {
-    entries(overridesFile(), list, items)
+    entries(file, list, items)
     overrides[list] = union(overrides[list], items)
     if (!keepOther && overrides[other]) overrides[other] = overrides[other].filter((item) => !items.includes(item))
-  })
+  }, root)
 }
 
-export function forgetEntries(items: string[]): void {
+export function forgetEntries(items: string[], root?: string): void {
   updateOverrides((overrides) => {
     for (const list of ["allow", "deny"] as const) if (overrides[list]) overrides[list] = overrides[list].filter((item) => !items.includes(item))
-  })
+  }, root)
 }
 
-export function setOverride(key: "preset" | "unknown" | "localhost", value: string | boolean): void {
+export function setOverride(key: "preset" | "unknown" | "localhost", value: string | boolean | null, root?: string): void {
   updateOverrides((overrides) => {
-    ;(overrides as Record<string, unknown>)[key] = value
-  })
+    if (value === null) delete (overrides as Record<string, unknown>)[key]
+    else (overrides as Record<string, unknown>)[key] = value
+  }, root)
 }

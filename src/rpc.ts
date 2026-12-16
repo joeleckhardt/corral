@@ -1,7 +1,8 @@
 import { Rpc } from "@opencode/plugin/rpc"
 
-export const DECISIONS = ["allow_once", "allow_session", "always_allow", "deny", "always_deny"] as const
+export const DECISIONS = ["allow_once", "allow_session", "allow_project", "always_allow", "deny", "deny_project", "always_deny"] as const
 export type Decision = (typeof DECISIONS)[number]
+export type PolicyScope = "global" | "project"
 
 export interface PolicyFields {
   preset?: string
@@ -12,18 +13,23 @@ export interface PolicyFields {
 }
 
 export interface PolicyUpdate {
-  preset?: string
-  unknown?: "allow" | "ask" | "deny"
-  localhost?: boolean
+  scope?: PolicyScope
+  root?: string
+  preset?: string | null
+  unknown?: "allow" | "ask" | "deny" | null
+  localhost?: boolean | null
   add?: { list: "allow" | "deny"; hosts: string[] }
   forget?: string[]
 }
 
 export interface PolicyResult {
+  root?: string
   configFile: string
   overridesFile: string
+  projectOverridesFile?: string
   config: PolicyFields
   overrides: PolicyFields
+  projectOverrides: PolicyFields
   merged: Required<PolicyFields>
 }
 

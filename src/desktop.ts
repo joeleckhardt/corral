@@ -6,16 +6,18 @@ import {
   isConcreteHost,
   loadPolicy,
   overridesFile,
+  projectOverridesFile,
   readConfig,
   readLog,
   readOverrides,
+  readProjectOverrides,
   refusedBy,
   setOverride,
   type AskRequest,
   type AskResult,
 } from "./network.ts"
 import { CorralError } from "./sandbox.ts"
-import { DECISIONS, type AskEvent, type Decision, type LogEntry, type PolicyResult } from "./rpc.ts"
+import { DECISIONS, type AskEvent, type Decision, type LogEntry, type PolicyResult, type PolicyScope } from "./rpc.ts"
 
 export const ASK_TIMEOUT_MS = 60_000
 const MAX_LOG = 500
@@ -23,6 +25,7 @@ const MAX_LOG = 500
 type Emit = (name: "ask" | "settled", data: Record<string, unknown>) => Promise<void>
 
 interface Pending {
+  root: string
   host: string
   expires: number
   settle(result: AskResult): void
@@ -38,6 +41,7 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
       if (closed || signal?.aborted) return resolve(undefined)
       const id = randomBytes(8).toString("hex")
       const entry: Pending = {
+        root,
         host,
         expires: Date.now() + timeoutMs,
         settle: (result) => {
@@ -62,17 +66,27 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
       entry.settle(undefined)
       return false
     }
+    const remembers = decision === "always_allow" || decision === "always_deny" || decision === "allow_project" || decision === "deny_project"
+    const isDeny = decision === "deny" || decision === "deny_project" || decision === "always_deny"
     try {
-      if ((decision === "always_allow" || decision === "always_deny") && !isConcreteHost(entry.host)) throw new CorralError("only a single host can be remembered")
+      if (remembers && !isConcreteHost(entry.host)) throw new CorralError("only a single host can be remembered")
       // A newer deny rule or a turned-off localhost wins over an approval that was waiting for the user.
-      if (decision !== "deny" && decision !== "always_deny" && refusedBy(loadPolicy(), entry.host)) throw new CorralError(`${entry.host} is denied by the current policy`)
+      if (!isDeny && refusedBy(loadPolicy(entry.root), entry.host)) throw new CorralError(`${entry.host} is denied by the current policy`)
+      if (decision === "allow_project") addEntries("allow", [entry.host], true, entry.root)
+      if (decision === "deny_project") addEntries("deny", [entry.host], false, entry.root)
       if (decision === "always_allow") addEntries("allow", [entry.host], true)
       if (decision === "always_deny") addEntries("deny", [entry.host])
     } catch (error) {
       entry.settle(undefined)
       throw error
     }
-    entry.settle(decision === "always_allow" ? "allow_session" : decision === "always_deny" ? "deny" : decision)
+    const resolved: AskResult =
+      decision === "always_allow" || decision === "allow_project"
+        ? "allow_session"
+        : isDeny
+          ? "deny"
+          : decision
+    entry.settle(resolved)
     return true
   }
 
@@ -84,12 +98,14 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
   return { ask, answer, close }
 }
 
-const snapshot = (): PolicyResult => ({
+const snapshot = (root?: string): PolicyResult => ({
+  ...(root ? { root, projectOverridesFile: projectOverridesFile(root) } : {}),
   configFile: configFile(),
   overridesFile: overridesFile(),
   config: readConfig(),
   overrides: readOverrides(),
-  merged: loadPolicy(),
+  projectOverrides: root ? readProjectOverrides(root) : {},
+  merged: loadPolicy(root),
 })
 
 const record = (value: unknown): Record<string, unknown> => {
@@ -104,19 +120,28 @@ const hostList = (value: unknown): string[] => {
 
 const SCALARS = ["preset", "unknown", "localhost"] as const
 
-function update(input: unknown) {
+function update(input: unknown, defaultRoot?: string) {
   const patch = record(input)
   for (const key of Object.keys(patch)) {
-    if (![...SCALARS, "add", "forget"].includes(key)) throw new CorralError(`unknown key "${key}"`)
+    if (!["scope", "root", ...SCALARS, "add", "forget"].includes(key)) throw new CorralError(`unknown key "${key}"`)
   }
-  for (const key of SCALARS) if (patch[key] !== undefined) setOverride(key, patch[key] as string | boolean)
+  const scope = (patch.scope ?? "global") as PolicyScope
+  if (scope !== "global" && scope !== "project") throw new CorralError(`"scope" must be global or project`)
+  if (patch.root !== undefined && (typeof patch.root !== "string" || !patch.root.startsWith("/"))) {
+    throw new CorralError(`"root" must be an absolute path`)
+  }
+  const effectiveRoot = (patch.root as string | undefined) ?? defaultRoot
+  if (scope === "project" && !effectiveRoot) throw new CorralError("project scope requires a project root")
+  const targetRoot = scope === "project" ? effectiveRoot : undefined
+
+  for (const key of SCALARS) if (patch[key] !== undefined) setOverride(key, patch[key] as string | boolean | null, targetRoot)
   if (patch.add !== undefined) {
     const { list, hosts } = record(patch.add)
     if (list !== "allow" && list !== "deny") throw new CorralError(`"add.list" must be allow or deny`)
-    addEntries(list, hostList(hosts))
+    addEntries(list, hostList(hosts), false, targetRoot)
   }
-  if (patch.forget !== undefined) forgetEntries(hostList(patch.forget))
-  return snapshot()
+  if (patch.forget !== undefined) forgetEntries(hostList(patch.forget), targetRoot)
+  return snapshot(effectiveRoot)
 }
 
 function log(input: unknown) {
@@ -145,9 +170,13 @@ const guarded =
     }
   }
 
-export const createHandlers = (asks: Pick<ReturnType<typeof createAsks>, "answer">) => ({
-  policy: async () => snapshot() as unknown as Record<string, unknown>,
-  update: guarded(update),
+export const createHandlers = (asks: Pick<ReturnType<typeof createAsks>, "answer">, root?: string) => ({
+  policy: guarded((input) => {
+    const requested = input === undefined ? {} : record(input)
+    const target = typeof requested.root === "string" && requested.root.startsWith("/") ? requested.root : root
+    return snapshot(target)
+  }),
+  update: guarded((input) => update(input, root)),
   log: guarded(log),
   answer: guarded((input) => {
     const { id, decision } = record(input)

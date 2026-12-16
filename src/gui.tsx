@@ -1,7 +1,7 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { Plugin, SettingsPage, type Context, type DialogHandle } from "@opencode/plugin/gui"
 import { isConcreteHost } from "./host.ts"
-import rpcDefinition, { type AskEvent, type Decision, type LogEntry, type PolicyResult, type PolicyUpdate } from "./rpc.ts"
+import rpcDefinition, { type AskEvent, type Decision, type LogEntry, type PolicyResult, type PolicyScope, type PolicyUpdate } from "./rpc.ts"
 
 const PRESETS = ["none", "minimal", "developer", "claude-code", "codex", "opencode", "enterprise"]
 const UNKNOWN = ["allow", "ask", "deny"] as const
@@ -59,6 +59,9 @@ function AskDialog(props: { ctx: Context; ask: AskEvent; location: Location; ent
           <ctx.ui.Button disabled={busy()} onClick={() => answer("allow_session")}>
             {ctx.t("ask.session")}
           </ctx.ui.Button>
+          <ctx.ui.Button disabled={busy()} onClick={() => answer("allow_project")}>
+            {ctx.t("ask.project")}
+          </ctx.ui.Button>
           <ctx.ui.Button variant="contrast" disabled={busy()} onClick={() => answer("always_allow")}>
             {ctx.t("ask.alwaysAllow")}
           </ctx.ui.Button>
@@ -99,13 +102,38 @@ function Settings(props: { ctx: Context }) {
   const [policy, setPolicy] = createSignal<PolicyResult>()
   const [log, setLog] = createSignal<LogEntry[]>([])
   const [error, setError] = createSignal("")
+  // "global" or a concrete project root directory.
+  const [selected, setSelected] = createSignal<string>("global")
   const [host, setHost] = createSignal<Record<"allow" | "deny", string>>({ allow: "", deny: "" })
 
-  const refresh = async () => {
+  const inheritValue = "__inherit__"
+
+  const availableRoots = (): string[] => {
+    const seen = new Set<string>()
+    const add = (dir: string | undefined) => {
+      if (dir && dir.startsWith("/") && dir !== "/") seen.add(dir)
+    }
+    const cur = ctx.sessions.current()
+    add(cur?.directory)
+    for (const s of ctx.sessions.list()) {
+      const dir = (s.location as { directory?: string } | undefined)?.directory
+      add(dir)
+    }
+    add(policy()?.root)
+    for (const entry of log()) add(entry.root)
+    return [...seen]
+  }
+
+  const activeScope = (): PolicyScope => (selected() === "global" ? "global" : "project")
+  const selectedRoot = (): string | undefined => (selected() === "global" ? undefined : selected())
+
+  const refresh = async (targetRoot?: string) => {
     try {
       const rpc = rpcOf(ctx)
-      const [next, recent] = await Promise.all([rpc.policy({}), rpc.log({ count: LOG_COUNT })])
-      setPolicy(next as PolicyResult)
+      const rootArg = targetRoot ?? selectedRoot()
+      const [next, recent] = await Promise.all([rpc.policy(rootArg ? { root: rootArg } : {}), rpc.log({ count: LOG_COUNT })])
+      const result = next as PolicyResult
+      setPolicy(result)
       setLog((recent as { entries: LogEntry[] }).entries.toReversed())
       setError("")
     } catch (e) {
@@ -114,9 +142,10 @@ function Settings(props: { ctx: Context }) {
   }
   const update = async (patch: PolicyUpdate): Promise<boolean> => {
     try {
-      setPolicy((await rpcOf(ctx).update(patch)) as PolicyResult)
+      const rootArg = selectedRoot()
+      setPolicy((await rpcOf(ctx).update({ scope: activeScope(), ...(rootArg ? { root: rootArg } : {}), ...patch })) as PolicyResult)
       setError("")
-      void refresh()
+      void refresh(rootArg)
       return true
     } catch (e) {
       setError(message(e))
@@ -127,10 +156,28 @@ function Settings(props: { ctx: Context }) {
   const add = (list: "allow" | "deny", name: string) => update({ add: { list, hosts: [name] } })
   const remove = (name: string) => update({ forget: [name] })
 
-  onMount(() => void refresh())
+  onMount(() => {
+    const initialRoot = ctx.sessions.current()?.directory ?? availableRoots()[0]
+    if (initialRoot) setSelected(initialRoot)
+    void refresh(initialRoot)
+  })
 
   const HostList = (list: { kind: "allow" | "deny" }) => {
     const names = () => policy()?.merged[list.kind] ?? []
+    const removable = (name: string) => {
+      const current = policy()
+      if (!current) return false
+      return activeScope() === "project" ? Boolean(current.projectOverrides?.[list.kind]?.includes(name)) : Boolean(current.overrides[list.kind]?.includes(name))
+    }
+    const sourceLabel = (name: string) => {
+      const current = policy()
+      if (!current) return undefined
+      const tags: string[] = []
+      if (current.config[list.kind]?.includes(name)) tags.push(ctx.t("host.fromConfig"))
+      if (current.overrides[list.kind]?.includes(name)) tags.push(ctx.t("host.fromGlobal"))
+      if (current.projectOverrides?.[list.kind]?.includes(name)) tags.push(ctx.t("host.fromProject"))
+      return tags.length ? tags.join(" · ") : undefined
+    }
     const submit = async () => {
       const name = host()[list.kind].trim()
       if (name && (await add(list.kind, name))) setHost({ ...host(), [list.kind]: "" })
@@ -138,21 +185,32 @@ function Settings(props: { ctx: Context }) {
     return (
       <ctx.ui.SettingsSection title={ctx.t(`${list.kind}.title`)}>
         <ctx.ui.SettingsRow title={ctx.t("host.add")} description={ctx.t(`${list.kind}.description`)}>
-          <div style={{ display: "flex", gap: "8px" }}>
-            <ctx.ui.TextInput
-              label={ctx.t("host.add")}
-              placeholder="*.example.com"
-              value={host()[list.kind]}
-              onInput={(value) => setHost({ ...host(), [list.kind]: value })}
-              onSubmit={submit}
-            />
+          <div
+            style={{
+              display: "flex",
+              "flex-wrap": "wrap",
+              "justify-content": "flex-end",
+              gap: "8px",
+              width: "17.5rem",
+              "max-width": "100%",
+            }}
+          >
+            <div style={{ flex: "1 1 10rem", "min-width": "0" }}>
+              <ctx.ui.TextInput
+                label={ctx.t("host.add")}
+                placeholder="*.example.com"
+                value={host()[list.kind]}
+                onInput={(value) => setHost({ ...host(), [list.kind]: value })}
+                onSubmit={submit}
+              />
+            </div>
             <ctx.ui.Button onClick={submit}>{ctx.t("host.addButton")}</ctx.ui.Button>
           </div>
         </ctx.ui.SettingsRow>
         <For each={names()} fallback={<ctx.ui.SettingsRow title={ctx.t("host.none")} />}>
           {(name) => (
-            <ctx.ui.SettingsRow title={<code>{name}</code>} description={policy()?.config[list.kind]?.includes(name) ? ctx.t("host.fromConfig") : undefined}>
-              <Show when={policy()?.overrides[list.kind]?.includes(name)}>
+            <ctx.ui.SettingsRow title={<code>{name}</code>} description={sourceLabel(name)}>
+              <Show when={removable(name)}>
                 <ctx.ui.IconButton icon="close" label={ctx.t("host.remove", { host: name })} onClick={() => void remove(name)} />
               </Show>
             </ctx.ui.SettingsRow>
@@ -178,38 +236,101 @@ function Settings(props: { ctx: Context }) {
         </p>
       </Show>
       <Show when={policy()}>
-        {(current) => (
-          <>
-            <ctx.ui.SettingsSection title={ctx.t("network.title")}>
-              <ctx.ui.SettingsRow id="corral.preset" title={ctx.t("preset.title")} description={ctx.t("preset.description")}>
-                <ctx.ui.Select
-                  label={ctx.t("preset.title")}
-                  options={PRESETS.map((value) => ({ value, label: value }))}
-                  value={current().merged.preset}
-                  onChange={(preset) => void update({ preset })}
-                />
-              </ctx.ui.SettingsRow>
-              <ctx.ui.SettingsRow id="corral.unknown" title={ctx.t("unknown.title")} description={ctx.t("unknown.description")}>
-                <ctx.ui.Select
-                  label={ctx.t("unknown.title")}
-                  options={UNKNOWN.map((value) => ({ value, label: ctx.t(`unknown.${value}`) }))}
-                  value={current().merged.unknown}
-                  onChange={(unknown) => void update({ unknown })}
-                />
-              </ctx.ui.SettingsRow>
-              <ctx.ui.SettingsRow id="corral.localhost" title={ctx.t("localhost.title")} description={ctx.t("localhost.description")}>
-                <ctx.ui.Switch
-                  label={ctx.t("localhost.title")}
-                  hideLabel
-                  checked={current().merged.localhost}
-                  onChange={(localhost) => void update({ localhost })}
-                />
-              </ctx.ui.SettingsRow>
-            </ctx.ui.SettingsSection>
-            <HostList kind="allow" />
-            <HostList kind="deny" />
-          </>
-        )}
+        {(current) => {
+          const isProject = () => activeScope() === "project"
+          const globalPreset = () => current().overrides.preset ?? current().config.preset ?? "developer"
+          const globalUnknown = () => current().overrides.unknown ?? current().config.unknown ?? "allow"
+          const globalLocalhost = () => current().overrides.localhost ?? current().config.localhost ?? true
+          const presetValue = () => (isProject() ? (current().projectOverrides?.preset ?? inheritValue) : globalPreset())
+          const unknownValue = () => (isProject() ? (current().projectOverrides?.unknown ?? inheritValue) : globalUnknown())
+          const localhostValue = () =>
+            isProject()
+              ? current().projectOverrides?.localhost === undefined
+                ? inheritValue
+                : current().projectOverrides.localhost
+                  ? "on"
+                  : "off"
+              : globalLocalhost()
+                ? "on"
+                : "off"
+
+          return (
+            <>
+              <ctx.ui.SettingsSection title={ctx.t("network.title")}>
+                <ctx.ui.SettingsRow
+                  id="corral.scope"
+                  title={ctx.t("scope.title")}
+                  description={
+                    isProject() && selectedRoot()
+                      ? ctx.t("scope.projectDescription", { project: basename(selectedRoot()!), root: selectedRoot()! })
+                      : ctx.t("scope.globalDescription")
+                  }
+                >
+                  <ctx.ui.Select
+                    label={ctx.t("scope.title")}
+                    options={[
+                      { value: "global", label: ctx.t("scope.global") },
+                      ...availableRoots().map((dir) => ({ value: dir, label: ctx.t("scope.project", { project: basename(dir) }) })),
+                    ]}
+                    value={selected()}
+                    onChange={(next) => {
+                      setSelected(next)
+                      void refresh(next === "global" ? undefined : next)
+                    }}
+                  />
+                </ctx.ui.SettingsRow>
+                <ctx.ui.SettingsRow id="corral.preset" title={ctx.t("preset.title")} description={ctx.t("preset.description")}>
+                  <ctx.ui.Select
+                    label={ctx.t("preset.title")}
+                    options={[
+                      ...(isProject() ? [{ value: inheritValue, label: ctx.t("scope.inherit", { value: globalPreset() }) }] : []),
+                      ...PRESETS.map((value) => ({ value, label: value })),
+                    ]}
+                    value={presetValue()}
+                    onChange={(preset) => void update({ preset: preset === inheritValue ? null : preset })}
+                  />
+                </ctx.ui.SettingsRow>
+                <ctx.ui.SettingsRow id="corral.unknown" title={ctx.t("unknown.title")} description={ctx.t("unknown.description")}>
+                  <ctx.ui.Select
+                    label={ctx.t("unknown.title")}
+                    options={[
+                      ...(isProject() ? [{ value: inheritValue, label: ctx.t("scope.inherit", { value: ctx.t(`unknown.${globalUnknown()}`) }) }] : []),
+                      ...UNKNOWN.map((value) => ({ value, label: ctx.t(`unknown.${value}`) })),
+                    ]}
+                    value={unknownValue()}
+                    onChange={(unknown) => void update({ unknown: unknown === inheritValue ? null : (unknown as "allow" | "ask" | "deny") })}
+                  />
+                </ctx.ui.SettingsRow>
+                <ctx.ui.SettingsRow id="corral.localhost" title={ctx.t("localhost.title")} description={ctx.t("localhost.description")}>
+                  <Show
+                    when={isProject()}
+                    fallback={
+                      <ctx.ui.Switch
+                        label={ctx.t("localhost.title")}
+                        hideLabel
+                        checked={globalLocalhost()}
+                        onChange={(localhost) => void update({ localhost })}
+                      />
+                    }
+                  >
+                    <ctx.ui.Select
+                      label={ctx.t("localhost.title")}
+                      options={[
+                        { value: inheritValue, label: ctx.t("scope.inherit", { value: ctx.t(globalLocalhost() ? "localhost.on" : "localhost.off") }) },
+                        { value: "on", label: ctx.t("localhost.on") },
+                        { value: "off", label: ctx.t("localhost.off") },
+                      ]}
+                      value={localhostValue()}
+                      onChange={(value) => void update({ localhost: value === inheritValue ? null : value === "on" })}
+                    />
+                  </Show>
+                </ctx.ui.SettingsRow>
+              </ctx.ui.SettingsSection>
+              <HostList kind="allow" />
+              <HostList kind="deny" />
+            </>
+          )
+        }}
       </Show>
       <ctx.ui.SettingsSection title={ctx.t("log.title")}>
         <For each={log()} fallback={<ctx.ui.SettingsRow title={ctx.t("log.none")} />}>
@@ -252,10 +373,17 @@ export default Plugin.define({
       "ask.deny": "Deny",
       "ask.once": "Allow once",
       "ask.session": "Allow for this command",
+      "ask.project": "Allow for this project",
       "ask.alwaysAllow": "Always allow",
       "ask.alwaysDeny": "Always deny",
       "ask.expired": "This request already expired or was answered",
       "network.title": "Network",
+      "scope.title": "Scope",
+      "scope.project": "This project ({{project}})",
+      "scope.global": "Global",
+      "scope.projectDescription": "Overrides for {{project}} ({{root}}).",
+      "scope.globalDescription": "Default overrides shared across all projects.",
+      "scope.inherit": "Inherit global ({{value}})",
       "preset.title": "Preset",
       "preset.description": "Hosts the sandbox may reach without asking.",
       "unknown.title": "Other hosts",
@@ -265,6 +393,8 @@ export default Plugin.define({
       "unknown.deny": "Deny",
       "localhost.title": "Localhost",
       "localhost.description": "Let sandboxed commands connect to and listen on local ports.",
+      "localhost.on": "Allowed",
+      "localhost.off": "Blocked",
       "allow.title": "Allowed hosts",
       "allow.description": "Patterns such as example.com or *.example.com.",
       "deny.title": "Denied hosts",
@@ -274,6 +404,8 @@ export default Plugin.define({
       "host.remove": "Remove {{host}}",
       "host.none": "None",
       "host.fromConfig": "from config",
+      "host.fromGlobal": "global",
+      "host.fromProject": "project",
       "log.title": "Recent decisions",
       "log.none": "No decisions yet",
       "log.allow": "Allow",

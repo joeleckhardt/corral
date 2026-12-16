@@ -3,7 +3,7 @@ import fs from "node:fs"
 import http from "node:http"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
-import { addEntries, configFile, forgetEntries, isConcreteHost, isLoopbackHost, loadPolicy, matchHost, nonoNetwork, overridesFile, readLog, setOverride, startApprovalServer, type Policy } from "../src/network.ts"
+import { addEntries, configFile, forgetEntries, isConcreteHost, isLoopbackHost, loadPolicy, matchHost, nonoNetwork, overridesFile, projectOverridesFile, readLog, setOverride, startApprovalServer, type Policy } from "../src/network.ts"
 import { CorralError } from "../src/sandbox.ts"
 
 // Short on purpose: the default temp dir would push socket paths over the 103 byte limit.
@@ -47,6 +47,36 @@ describe("loadPolicy", () => {
     writeJson(configFile(), { preset: "minimal", allow: ["a.com", "b.com"], deny: ["x.com"], unknown: "deny", localhost: false })
     writeJson(overridesFile(), { allow: ["b.com", "c.com"], unknown: "ask" })
     expect(loadPolicy()).toEqual({ preset: "minimal", allow: ["a.com", "b.com", "c.com"], deny: ["x.com"], unknown: "ask", localhost: false })
+  })
+
+  test("per-project overrides layer on top of global overrides and stay isolated per root", () => {
+    const projA = path.join(scratch, "proj-a")
+    const projB = path.join(scratch, "proj-b")
+    writeJson(configFile(), { preset: "minimal", allow: ["cfg.com"] })
+    writeJson(overridesFile(), { allow: ["global.com"], unknown: "deny", localhost: true })
+    addEntries("allow", ["only-a.com"], false, projA)
+    setOverride("localhost", false, projA)
+    setOverride("unknown", "allow", projA)
+
+    expect(loadPolicy(projA)).toEqual({
+      preset: "minimal",
+      allow: ["cfg.com", "global.com", "only-a.com"],
+      deny: [],
+      unknown: "allow",
+      localhost: false,
+    })
+    expect(loadPolicy(projB)).toEqual({
+      preset: "minimal",
+      allow: ["cfg.com", "global.com"],
+      deny: [],
+      unknown: "deny",
+      localhost: true,
+    })
+    expect(fs.existsSync(projectOverridesFile(projA))).toBe(true)
+
+    setOverride("localhost", null, projA)
+    forgetEntries(["only-a.com"], projA)
+    expect(loadPolicy(projA)).toMatchObject({ localhost: true, allow: ["cfg.com", "global.com"] })
   })
 
   test("a symlinked config file is followed", () => {

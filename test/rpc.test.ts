@@ -3,7 +3,7 @@ import fs from "node:fs"
 import http from "node:http"
 import path from "node:path"
 import { createAsks, createHandlers } from "../src/desktop.ts"
-import { addEntries, overridesFile, readLog, setOverride, startApprovalServer, type ApprovalServer } from "../src/network.ts"
+import { addEntries, overridesFile, projectOverridesFile, readLog, setOverride, startApprovalServer, type ApprovalServer } from "../src/network.ts"
 import { CorralError } from "../src/sandbox.ts"
 import type { AskEvent } from "../src/rpc.ts"
 
@@ -61,8 +61,10 @@ describe("ask and answer", () => {
       const cases = [
         ["allow_once", "allow"],
         ["allow_session", "allow_session"],
+        ["allow_project", "allow_session"],
         ["always_allow", "allow_session"],
         ["deny", "deny"],
+        ["deny_project", "deny"],
         ["always_deny", "deny"],
       ] as const
       for (const [i, [decision, expected]] of cases.entries()) {
@@ -76,7 +78,8 @@ describe("ask and answer", () => {
         expect(events.at(-1)).toMatchObject({ name: "settled", data: { id: ask.id } })
         expect(asks.answer(ask.id, decision)).toBe(false)
       }
-      expect(JSON.parse(fs.readFileSync(overridesFile(), "utf8"))).toMatchObject({ allow: ["h2.invalid"], deny: ["h4.invalid"] })
+      expect(JSON.parse(fs.readFileSync(overridesFile(), "utf8"))).toMatchObject({ allow: ["h3.invalid"], deny: ["h6.invalid"] })
+      expect(JSON.parse(fs.readFileSync(projectOverridesFile("/proj"), "utf8"))).toMatchObject({ allow: ["h2.invalid"], deny: ["h5.invalid"] })
     } finally {
       await closeAll(server)
     }
@@ -212,12 +215,14 @@ describe("ask and answer", () => {
 })
 
 describe("rpc handlers", () => {
-  const handlers = createHandlers(createAsks(async () => {}))
+  const handlers = createHandlers(createAsks(async () => {}), "/proj")
 
   test("policy, update and log", async () => {
-    const initial: any = await handlers.policy()
+    const initial: any = await handlers.policy({}, context)
+    expect(initial.root).toBe("/proj")
     expect(initial.merged).toEqual({ preset: "developer", allow: [], deny: [], unknown: "ask", localhost: true })
     expect(initial.overrides).toEqual({ unknown: "ask" })
+    expect(initial.projectOverrides).toEqual({})
     const updated: any = await handlers.update({ preset: "minimal", add: { list: "allow", hosts: ["a.com", "b.com"] } }, context)
     expect(updated.overrides).toEqual({ unknown: "ask", preset: "minimal", allow: ["a.com", "b.com"] })
     expect(((await handlers.update({ add: { list: "deny", hosts: ["a.com"] }, localhost: false }, context)) as any).overrides).toEqual({
@@ -227,6 +232,15 @@ describe("rpc handlers", () => {
       allow: ["b.com"],
       deny: ["a.com"],
     })
+    const projUpdated: any = await handlers.update(
+      { scope: "project", localhost: true, add: { list: "allow", hosts: ["proj.com"] } },
+      context,
+    )
+    expect(projUpdated.projectOverrides).toEqual({ localhost: true, allow: ["proj.com"] })
+    expect(projUpdated.merged).toMatchObject({ localhost: true, allow: ["b.com", "proj.com"] })
+    const projReset: any = await handlers.update({ scope: "project", localhost: null, forget: ["proj.com"] }, context)
+    expect(projReset.projectOverrides).toEqual({ allow: [] })
+    expect(projReset.merged.localhost).toBe(false)
     expect(((await handlers.update({ forget: ["a.com", "b.com"] }, context)) as any).overrides.deny).toEqual([])
     expect(await handlers.log({ count: 5 }, context)).toEqual({ entries: [] })
   })

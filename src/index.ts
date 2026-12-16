@@ -51,7 +51,7 @@ export default Plugin.define({
       await stop()
       throw error
     }
-    registration = await ctx.rpc.register(rpcDefinition, createHandlers(asks)).catch(fail)
+    registration = await ctx.rpc.register(rpcDefinition, createHandlers(asks, root)).catch(fail)
     // The wrapper takes policy paths and the socket from here, never from the session-influenced environment.
     const dirs = { CORRAL_CONFIG_DIR: configDir(), CORRAL_STATE_DIR: stateDir() }
 

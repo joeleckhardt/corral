@@ -1,6 +1,7 @@
+import path from "node:path"
 import pkg from "../package.json" with { type: "json" }
 import { runHelperServer } from "./helper.ts"
-import { addEntries, configFile, forgetEntries, loadPolicy, overridesFile, readLog, setOverride } from "./network.ts"
+import { addEntries, configFile, forgetEntries, loadPolicy, overridesFile, projectOverridesFile, readLog, setOverride } from "./network.ts"
 import { CorralError } from "./sandbox.ts"
 import { runShellWrap } from "./shell-wrapper.ts"
 import { runWebfetchWorker } from "./webfetch.ts"
@@ -8,40 +9,66 @@ import { runWebfetchWorker } from "./webfetch.ts"
 const USAGE = `corral ${pkg.version}: run OpenCode's shell and file tools inside a nono sandbox
 
 Usage:
-  corral shell-wrap <shell args...>   run a shell inside nono (CORRAL_ROOT selects the project)
-  corral helper --serve               JSON-lines file helper (started by the plugin inside nono)
-  corral net show                     the merged network policy and its files
-  corral net allow|deny <host>...     add to the overrides (moves the entry out of the other list)
-  corral net forget <host>...         remove from the overrides
-  corral net unknown <allow|ask|deny> what to do with hosts on neither list
-  corral net localhost <on|off>       let the sandbox reach localhost ports
-  corral net preset <name|none>       nono network profile (minimal, developer, claude-code, codex, opencode, enterprise)
-  corral net log [n]                  the last n network decisions (default 50)
+  corral shell-wrap <shell args...>                run a shell inside nono (CORRAL_ROOT selects the project)
+  corral helper --serve                            JSON-lines file helper (started by the plugin inside nono)
+  corral net [--project [dir]] show                the merged network policy and its files
+  corral net [--project [dir]] allow|deny <host>.. add to the overrides (moves the entry out of the other list)
+  corral net [--project [dir]] forget <host>...    remove from the overrides
+  corral net [--project [dir]] unknown <allow|ask|deny|reset>
+  corral net [--project [dir]] localhost <on|off|reset>
+  corral net [--project [dir]] preset <name|none|reset>
+  corral net log [n]                               the last n network decisions (default 50)
   corral version
 `
 
-function net([sub, ...args]: string[]): void {
+function parseProjectFlag(argv: string[]): { project?: string; rest: string[] } {
+  if (argv[0] !== "--project" && argv[0] !== "-p") return { rest: argv }
+  const next = argv[1]
+  const subcommands = new Set(["show", "allow", "deny", "forget", "unknown", "preset", "localhost", "log"])
+  if (!next || subcommands.has(next)) {
+    const cwd = process.env.CORRAL_CWD || process.cwd()
+    return { project: path.resolve(cwd), rest: argv.slice(1) }
+  }
+  const base = process.env.CORRAL_CWD || process.cwd()
+  return { project: path.resolve(base, next), rest: argv.slice(2) }
+}
+
+function net(rawArgs: string[]): void {
+  const { project, rest } = parseProjectFlag(rawArgs)
+  const [sub, ...args] = rest
   const need = () => {
     if (!args.length) throw new CorralError(`net ${sub} needs an argument`)
   }
   switch (sub) {
     case "show":
-      console.log(JSON.stringify({ config: configFile(), overrides: overridesFile(), policy: loadPolicy() }, null, 2))
+      console.log(
+        JSON.stringify(
+          {
+            config: configFile(),
+            overrides: overridesFile(),
+            ...(project ? { project, projectOverrides: projectOverridesFile(project) } : {}),
+            policy: loadPolicy(project),
+          },
+          null,
+          2,
+        ),
+      )
       return
     case "allow":
     case "deny":
       need()
-      return addEntries(sub, args)
+      return addEntries(sub, args, false, project)
     case "forget":
       need()
-      return forgetEntries(args)
+      return forgetEntries(args, project)
     case "unknown":
     case "preset":
       need()
-      return setOverride(sub, args[0]!)
+      return setOverride(sub, args[0] === "reset" ? null : args[0]!, project)
     case "localhost":
-      if (args[0] !== "on" && args[0] !== "off") throw new CorralError("net localhost needs on or off")
-      return setOverride("localhost", args[0] === "on")
+      if (args[0] === "reset") return setOverride("localhost", null, project)
+      if (args[0] !== "on" && args[0] !== "off") throw new CorralError("net localhost needs on, off or reset")
+      return setOverride("localhost", args[0] === "on", project)
     case "log": {
       const count = Number(args[0] ?? 50)
       if (!Number.isInteger(count) || count < 1) throw new CorralError("net log needs a positive count")

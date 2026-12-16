@@ -92,10 +92,11 @@ Use the object form in `opencode.json(c)` to configure corral:
 
 Sandboxed shell commands route network access through nono's proxy. Known hosts from a preset pass, denied hosts are blocked, and everything else follows `unknown`.
 
-Policy is loaded from two optional JSON files (all fields optional):
+Policy is loaded from optional JSON files (all fields optional):
 
 - `~/.config/corral/network.json` — static config you manage yourself (read-only symlinks such as Nix/Home Manager work). Honours `$XDG_CONFIG_HOME`.
-- `~/.local/state/corral/network.json` — mutable overrides edited by `corral net` and OpenCode Desktop. Honours `$XDG_STATE_HOME`. Decisions are logged to `network-log.jsonl` next to it.
+- `~/.local/state/corral/network.json` — global mutable overrides edited by `corral net` and OpenCode Desktop. Honours `$XDG_STATE_HOME`. Decisions are logged to `network-log.jsonl` next to it.
+- `~/.local/state/corral/projects/<hash>.json` — per-project overrides edited by `corral net --project` and OpenCode Desktop. Lists are merged on top of global/config; scalar fields (`preset`, `unknown`, `localhost`) override global values when set.
 
 ```json
 {
@@ -121,12 +122,13 @@ Policy is loaded from two optional JSON files (all fields optional):
 
 In **Settings → Corral** (when corral is loaded globally):
 
+- Switch scope between **This project** (overrides for the current project, inheriting global values by default) and **Global**.
 - Change `preset`, `unknown` ("Other hosts"), and `localhost`.
-- Add or remove allowed and denied host patterns (entries from `~/.config/corral/network.json` are marked "from config" and read-only).
+- Add or remove allowed and denied host patterns (entries are labeled with their source: `from config`, `global`, `project`).
 - Inspect the last 50 network decisions and click **Allow** or **Deny** on any concrete host.
-- When **Other hosts** is set to **Ask**, reaching an unknown host opens an approval dialog in every Desktop window (and sends a system notification if the app is in the background) with choices: **Deny**, **Allow once**, **Allow for this command**, **Always allow**, and **Always deny**.
+- When **Other hosts** is set to **Ask**, reaching an unknown host opens an approval dialog in every Desktop window (and sends a system notification if the app is in the background) with choices: **Deny**, **Allow once**, **Allow for this command**, **Allow for this project**, **Always allow**, and **Always deny**.
 
-All UI edits write to `~/.local/state/corral/network.json` (the same file `corral net` uses). The plugin's RPC requires the OpenCode server password, which sandboxed processes do not have, so the agent cannot answer its own prompts or modify policy.
+All UI edits write to `~/.local/state/corral/network.json` (global) or `~/.local/state/corral/projects/<hash>.json` (per project), the same files `corral net` uses. The plugin's RPC requires the OpenCode server password, which sandboxed processes do not have, so the agent cannot answer its own prompts or modify policy.
 
 ### Managing from the CLI
 
@@ -135,10 +137,15 @@ bin/corral net show
 bin/corral net allow api.linear.app
 bin/corral net deny pastebin.com
 bin/corral net forget pastebin.com
-bin/corral net unknown ask          # allow | ask | deny
-bin/corral net localhost off        # on | off
-bin/corral net preset minimal       # none | minimal | developer | claude-code | codex | opencode | enterprise
+bin/corral net unknown ask          # allow | ask | deny | reset
+bin/corral net localhost off        # on | off | reset
+bin/corral net preset minimal       # none | minimal | developer | claude-code | codex | opencode | enterprise | reset
 bin/corral net log 20
+
+# Per-project overrides (defaults to current directory if no path is given):
+bin/corral net --project allow api.linear.app
+bin/corral net --project /path/to/repo localhost off
+bin/corral net --project localhost reset
 ```
 
 Changes take effect on the next command and for any new unknown hosts on running commands (already-decided static hosts and previously granted hosts stay as they were when the command started). An unreadable, invalid, or oversized (> 64 KiB) policy file causes shell commands to fail closed.

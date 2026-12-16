@@ -54,7 +54,7 @@ export function runShellWrap(args: string[]): void {
       root: env.CORRAL_ROOT,
       command: resolveRealShell(env.CORRAL_REAL_SHELL),
       args,
-      network: nonoNetwork(loadPolicy(), env.CORRAL_APPROVAL_SOCKET),
+      network: nonoNetwork(loadPolicy(env.CORRAL_ROOT), env.CORRAL_APPROVAL_SOCKET),
       commandPolicies: signing ? buildOnePasswordCommandPolicies(signing) : undefined,
       options,
     })

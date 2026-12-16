@@ -214,7 +214,7 @@ export async function runSandboxedWebfetch(input: {
     command: runtime.command,
     args: runtime.args,
     readFiles: [runtime.command],
-    network: nonoNetwork(loadPolicy(), input.approvalSocket),
+    network: nonoNetwork(loadPolicy(input.root), input.approvalSocket),
     options: input.options,
   })
   const env = { ...scrubEnv(process.env), ...runtime.env }
