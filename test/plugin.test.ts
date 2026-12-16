@@ -14,7 +14,9 @@ const root = tempProject("corral-plugin-")
 const file = (name: string) => path.join(root, name)
 
 type Tool = { execute: (input: any, context: any) => Promise<any> }
-const tools: Record<string, Tool> = Object.fromEntries(["read", "edit", "write", "patch"].map((id) => [id, { execute: async () => "builtin" }]))
+const tools: Record<string, Tool> = Object.fromEntries(
+  ["read", "edit", "write", "patch", "glob", "grep", "webfetch"].map((id) => [id, { execute: async () => "builtin" }]),
+)
 const asserts: any[] = []
 let shellHook: (event: any) => void
 let rejectPermission: Error | undefined
@@ -368,6 +370,72 @@ describe("patch", () => {
   test("protected paths are denied by the sandbox", async () => {
     await expect(tools.patch!.execute({ patchText: wrap("*** Add File: .envrc", "+x") }, context)).rejects.toThrow(/Sandbox denied/)
     expect(fs.readFileSync(file(".envrc"), "utf8")).toBe("")
+  })
+})
+
+describe("glob", () => {
+  test("asks permission and returns matching project files", async () => {
+    asserts.length = 0
+    const result = await tools.glob!.execute({ pattern: "**/*.txt" }, context)
+    expect(asserts).toHaveLength(1)
+    expect(asserts[0]).toMatchObject({ action: "glob", resources: ["**/*.txt"], metadata: { root: "." } })
+    expect(result.output.map((e: any) => e.path)).toContain("hello.txt")
+    expect(result.content).toContain(file("hello.txt"))
+    expect(result.metadata.truncated).toBe(false)
+  })
+
+  test("external path asks external_directory first and sandbox denies ~/.ssh", async () => {
+    asserts.length = 0
+    await expect(tools.glob!.execute({ pattern: "*", path: "~/.ssh" }, context)).rejects.toThrow(/Sandbox denied glob/)
+    expect(asserts.map((a) => a.action)).toEqual(["external_directory", "glob"])
+    expect(asserts[0]).toMatchObject({ resources: [path.join(process.env.HOME!, ".ssh/*")] })
+  })
+})
+
+describe("grep", () => {
+  test("asks permission and returns formatted matches", async () => {
+    asserts.length = 0
+    const result = await tools.grep!.execute({ pattern: "alpha" }, context)
+    expect(asserts).toHaveLength(1)
+    expect(asserts[0]).toMatchObject({ action: "grep", resources: ["alpha"], metadata: { root: "." } })
+    expect(result.output).toHaveLength(1)
+    expect(result.output[0]).toMatchObject({ entry: { path: "hello.txt", type: "file" }, line: 1 })
+    expect(result.content).toContain("Found 1 matches")
+    expect(result.metadata).toEqual({ matches: 1, truncated: false })
+  })
+
+  test("sandbox denies grepping ~/.ssh", async () => {
+    asserts.length = 0
+    await expect(tools.grep!.execute({ pattern: "rsa", path: "~/.ssh" }, context)).rejects.toThrow(/Sandbox denied grep/)
+    expect(asserts.map((a) => a.action)).toEqual(["external_directory", "grep"])
+  })
+})
+
+describe("webfetch", () => {
+  test("asks permission and fetches through nono", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("<html><body><h1>Hello</h1><p>World</p></body></html>", { headers: { "content-type": "text/html" } }),
+    })
+    try {
+      asserts.length = 0
+      const url = `http://127.0.0.1:${server.port}/test`
+      const result = await tools.webfetch!.execute({ url, format: "markdown" }, context)
+      expect(asserts).toHaveLength(1)
+      expect(asserts[0]).toMatchObject({ action: "webfetch", resources: [url], metadata: { url, format: "markdown" } })
+      expect(result).toEqual({
+        output: { contentType: "text/html", output: "# Hello\n\nWorld" },
+        content: "# Hello\n\nWorld",
+        metadata: { contentType: "text/html" },
+      })
+    } finally {
+      await server.stop(true)
+    }
+  })
+
+  test("rejects non-http URLs as tool errors", async () => {
+    await expect(tools.webfetch!.execute({ url: "file:///etc/hosts" }, context)).rejects.toMatchObject({ _tag: "Tool.Error" })
   })
 })
 

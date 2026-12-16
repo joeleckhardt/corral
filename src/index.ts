@@ -7,8 +7,9 @@ import { createAsks, createHandlers } from "./desktop.ts"
 import { startApprovalServer, type ApprovalServer } from "./network.ts"
 import rpcDefinition from "./rpc.ts"
 import { HelperClient, HelperError } from "./helper-client.ts"
-import type { EditResult, PlanResult, ReadResult } from "./types.ts"
+import type { EditResult, GlobResult, GrepResult, PlanResult, ReadResult } from "./types.ts"
 import { CorralError, displayPath, isSecretEnvName, packageRoot, type SandboxOptions } from "./sandbox.ts"
+import { runSandboxedWebfetch } from "./webfetch.ts"
 import { configDir, stateDir } from "./xdg.ts"
 
 const corralShell = path.join(packageRoot, "bin/corral-shell")
@@ -70,11 +71,11 @@ export default Plugin.define({
     const source = (context: ToolContext) => ({ type: "tool" as const, messageID: context.messageID, id: context.id })
 
     // Same check as OpenCode's built-in tools make for targets outside the project, before touching anything.
-    const assertExternalIfNeeded = async (input: string, context: ToolContext, asked = new Set<string>()) => {
+    const assertExternalIfNeeded = async (input: string, context: ToolContext, asked = new Set<string>(), asDir = false) => {
       const resolved = resolve(input)
       const rel = path.relative(root, resolved)
       if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) return
-      const pattern = path.join(path.dirname(resolved), "*")
+      const pattern = path.join(asDir ? resolved : path.dirname(resolved), "*")
       if (asked.has(pattern)) return
       asked.add(pattern)
       await ctx.permission.assert({
@@ -244,10 +245,142 @@ export default Plugin.define({
           }
         }
       })
+
+      editor.update("glob", (tool) => {
+        tool.execute = async (input: any, context) => {
+          const pattern = String(input.pattern)
+          if (input.path !== undefined) await assertExternalIfNeeded(String(input.path), context, new Set(), true)
+          const resolvedRoot = input.path !== undefined ? display(String(input.path)) : "."
+          await ctx.permission.assert({
+            sessionID: context.sessionID,
+            agent: context.agent,
+            source: source(context),
+            action: "glob",
+            resources: [pattern],
+            save: ["*"],
+            metadata: {
+              root: resolvedRoot,
+              ...(input.path !== undefined ? { path: String(input.path) } : {}),
+            },
+          })
+          const res = await call<GlobResult>(
+            "glob",
+            { pattern, path: input.path, hidden: input.hidden, limit: input.limit },
+            context.signal,
+          )
+          const output = res.entries.map((entry) => ({ path: entry.path, type: entry.type }))
+          const content =
+            res.entries.length === 0
+              ? "No files found"
+              : res.entries.map((entry) => entry.resolvedPath).join("\n") +
+                (res.truncated
+                  ? `\n\n(Results are truncated: showing first ${res.entries.length} results. Consider using a more specific path or pattern.)`
+                  : "")
+          return {
+            output,
+            content,
+            metadata: { count: res.entries.length, truncated: res.truncated },
+          }
+        }
+      })
+
+      editor.update("grep", (tool) => {
+        tool.execute = async (input: any, context) => {
+          const pattern = String(input.pattern)
+          if (input.path !== undefined) await assertExternalIfNeeded(String(input.path), context)
+          await ctx.permission.assert({
+            sessionID: context.sessionID,
+            agent: context.agent,
+            source: source(context),
+            action: "grep",
+            resources: [pattern],
+            save: ["*"],
+            metadata: {
+              root: ".",
+              ...(input.path !== undefined ? { path: String(input.path) } : {}),
+            },
+          })
+          const res = await call<GrepResult>(
+            "grep",
+            {
+              pattern,
+              path: input.path,
+              include: input.include,
+              caseSensitive: input.caseSensitive,
+              literal: input.literal,
+              limit: input.limit,
+            },
+            context.signal,
+          )
+          const output = res.matches.map((match) => ({
+            entry: { path: match.path, type: "file" as const },
+            line: match.line,
+            offset: match.offset,
+            text: match.text,
+            submatches: match.submatches,
+          }))
+          let content: string
+          if (res.matches.length === 0) {
+            content = "No matches found"
+          } else {
+            const lines: string[] = [`Found ${res.matches.length} matches`]
+            let currentFile = ""
+            for (const match of res.matches) {
+              if (match.resolvedPath !== currentFile) {
+                currentFile = match.resolvedPath
+                lines.push(`${currentFile}:`)
+              }
+              lines.push(`  Line ${match.line}: ${match.text}`)
+            }
+            if (res.truncated) {
+              lines.push("", `(Results are truncated: showing first ${res.matches.length} results. Consider using a more specific path or pattern.)`)
+            }
+            content = lines.join("\n")
+          }
+          return {
+            output,
+            content,
+            metadata: { matches: res.matches.length, truncated: res.truncated },
+          }
+        }
+      })
+
+      editor.update("webfetch", (tool) => {
+        tool.execute = async (input: any, context) => {
+          const url = String(input.url)
+          const format = input.format === "text" || input.format === "html" || input.format === "markdown" ? input.format : "markdown"
+          await ctx.permission.assert({
+            sessionID: context.sessionID,
+            agent: context.agent,
+            source: source(context),
+            action: "webfetch",
+            resources: [url],
+            save: ["*"],
+            metadata: { url, format },
+          })
+          try {
+            const res = await runSandboxedWebfetch({
+              root,
+              request: { url, format, timeout: input.timeout },
+              approvalSocket: approval?.socket,
+              options,
+              signal: context.signal,
+            })
+            return {
+              output: { contentType: res.contentType, output: res.output },
+              content: res.output,
+              metadata: { contentType: res.contentType },
+            }
+          } catch (error) {
+            if (error instanceof CorralError) throw new ToolError({ message: error.message })
+            throw error
+          }
+        }
+      })
     }).catch(fail)
 
     const tools = new Set((await ctx.tool.list().catch(fail)).map((tool) => tool.id))
-    for (const name of ["read", "edit", "write", "patch"]) {
+    for (const name of ["read", "edit", "write", "patch", "glob", "grep", "webfetch"]) {
       if (!tools.has(name)) console.error(`corral: built-in tool "${name}" not found; it cannot be sandboxed`)
     }
 

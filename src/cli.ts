@@ -3,6 +3,7 @@ import { runHelperServer } from "./helper.ts"
 import { addEntries, configFile, forgetEntries, loadPolicy, overridesFile, readLog, setOverride } from "./network.ts"
 import { CorralError } from "./sandbox.ts"
 import { runShellWrap } from "./shell-wrapper.ts"
+import { runWebfetchWorker } from "./webfetch.ts"
 
 const USAGE = `corral ${pkg.version}: run OpenCode's shell and file tools inside a nono sandbox
 
@@ -67,6 +68,9 @@ switch (command) {
       process.exit(1)
     }
     runHelperServer()
+    break
+  case "webfetch":
+    await runWebfetchWorker()
     break
   case "net":
     try {

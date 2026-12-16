@@ -92,13 +92,13 @@ async function tool(name: string, input: Record<string, unknown>): Promise<ToolR
 }
 
 /** Runs a command through the server's shell API and returns its output and exit status. */
-async function shell(command: string) {
-  const created = await api("POST", "/api/shell", { command })
+async function shell(command: string, directory = project) {
+  const created = await api("POST", "/api/shell", { command }, directory)
   const info = await waitFor("shell to exit", async () => {
-    const current = await api("GET", `/api/shell/${created.id}`)
+    const current = await api("GET", `/api/shell/${created.id}`, undefined, directory)
     return current.status === "running" ? undefined : current
   })
-  const { output } = await api("GET", `/api/shell/${created.id}/output`)
+  const { output } = await api("GET", `/api/shell/${created.id}/output`, undefined, directory)
   return { shell: info.shell as string, exit: info.exit as number | undefined, output: output as string }
 }
 
@@ -234,6 +234,25 @@ describe("opencode serve + corral", () => {
     expect(result).toMatchObject({ exit: 0, output: `ok\n${project}\n` })
   })
 
+  test("the first shell command at a fresh location is already sandboxed", async () => {
+    // `state` sits under ~/Projects, outside every scratch project, and nono does not make it writable.
+    const attempts = []
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const fresh = tempProject("corral-e2e-cold-")
+      const escaped = path.join(state, `escaped-${attempt}`)
+      try {
+        seedProject(fresh)
+        fs.writeFileSync(path.join(fresh, "opencode.json"), JSON.stringify({ plugins: [repo] }))
+        const result = await shell(`echo x > ${escaped}`, fresh)
+        attempts.push({ shell: result.shell, escaped: fs.existsSync(escaped) })
+      } finally {
+        fs.rmSync(fresh, { recursive: true, force: true })
+        fs.rmSync(escaped, { force: true })
+      }
+    }
+    expect(attempts).toEqual(Array(5).fill({ shell: path.join(repo, "bin/corral-shell"), escaped: false }))
+  })
+
   test("~/.ssh is denied by the kernel", async () => {
     const result = await shell("ls ~/.ssh")
     expect(result.exit).not.toBe(0)
@@ -337,6 +356,37 @@ describe("opencode serve + corral", () => {
       expect(run.error).toContain("Sandbox denied patch")
       expect(fs.existsSync(path.join(project, "p-other.txt"))).toBe(false)
       expect(fs.readFileSync(path.join(project, ".envrc"), "utf8")).toBe("")
+    })
+
+    test("glob and grep run through the sandboxed helper and deny ~/.ssh", async () => {
+      const g = await tool("glob", { pattern: "*.txt" })
+      expect(g.error).toBeUndefined()
+      expect(g.result!.output.map((e: any) => e.path)).toContain("hello.txt")
+      expect(g.evaluations).toEqual([{ action: "glob", resources: ["*.txt"], metadata: { root: "." } }])
+      expect((await tool("glob", { pattern: "*", path: "~/.ssh" })).error).toContain("Sandbox denied glob")
+
+      const gr = await tool("grep", { pattern: "ALPHA" })
+      expect(gr.error).toBeUndefined()
+      expect(gr.result!.output[0]).toMatchObject({ entry: { path: "hello.txt", type: "file" }, line: 1 })
+      expect(gr.evaluations).toEqual([{ action: "grep", resources: ["ALPHA"], metadata: { root: "." } }])
+      expect((await tool("grep", { pattern: "key", path: "~/.ssh" })).error).toContain("Sandbox denied grep")
+    })
+
+    test("webfetch enforces the corral network policy inside nono", async () => {
+      const srv = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("from-local", { headers: { "content-type": "text/plain" } }) })
+      try {
+        const url = `http://127.0.0.1:${srv.port}/ok`
+        const ok = await tool("webfetch", { url, format: "text" })
+        expect(ok.error).toBeUndefined()
+        expect(ok.result!.content).toBe("from-local")
+
+        await api("POST", "/api/rpc/corral/update", { input: { localhost: false } })
+        const blocked = await tool("webfetch", { url, format: "text" })
+        expect(blocked.error).toBeDefined()
+      } finally {
+        await api("POST", "/api/rpc/corral/update", { input: { localhost: true } })
+        await srv.stop(true)
+      }
     })
   })
 })

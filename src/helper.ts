@@ -1,12 +1,13 @@
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import readline from "node:readline"
-import { displayPath } from "./sandbox.ts"
+import { displayPath, which } from "./sandbox.ts"
 import { unifiedDiff } from "./diff.ts"
 import { applyChunks, parsePatch, PatchError } from "./patch.ts"
-import type { EditResult, PingResult, PlanFile, PlanResult, ReadResult } from "./types.ts"
+import type { EditResult, GlobEntry, GlobResult, GrepMatch, GrepResult, PingResult, PlanFile, PlanResult, ReadResult } from "./types.ts"
 
 const MAX_LIMIT = 2000
 const MAX_BYTES = 50 * 1024
@@ -486,7 +487,237 @@ function patch(params: Params): PlanResult {
   })
 }
 
-function handle(method: string, params: Params): PingResult | ReadResult | EditResult | PlanResult {
+const DEFAULT_GLOB_LIMIT = 100
+const DEFAULT_GREP_LIMIT = 100
+const MAX_SEARCH_LIMIT = 2000
+const MAX_LINE_LENGTH = 2000
+const MAX_RG_BUFFER = 32 * 1024 * 1024
+
+function globToRegExp(pattern: string): RegExp {
+  let re = "^"
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        i++
+        if (pattern[i + 1] === "/") {
+          i++
+          re += "(?:.*/)?"
+        } else {
+          re += ".*"
+        }
+      } else {
+        re += "[^/]*"
+      }
+    } else if (ch === "?") {
+      re += "[^/]"
+    } else if (ch === "[") {
+      const end = pattern.indexOf("]", i + 1)
+      if (end !== -1) {
+        let cls = pattern.slice(i + 1, end)
+        if (cls.startsWith("!")) cls = "^" + cls.slice(1)
+        re += `[${cls}]`
+        i = end
+      } else {
+        re += "\\["
+      }
+    } else if (ch === "{") {
+      const end = pattern.indexOf("}", i + 1)
+      if (end !== -1) {
+        const alts = pattern
+          .slice(i + 1, end)
+          .split(",")
+          .map((alt) => alt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        re += `(?:${alts.join("|")})`
+        i = end
+      } else {
+        re += "\\{"
+      }
+    } else if (/[.+^$()|\\]/.test(ch)) {
+      re += "\\" + ch
+    } else {
+      re += ch
+    }
+  }
+  return new RegExp(re + "$")
+}
+
+function checkTargetAccess(target: string, display: string, method: string): fs.Stats {
+  const stat = fs.statSync(target)
+  if (stat.isDirectory()) {
+    // Opening the directory forces the kernel to enforce read permission on the root itself.
+    fs.readdirSync(target)
+  } else if (stat.isFile()) {
+    const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+    fs.closeSync(fd)
+  } else {
+    throw new HelperError(`Cannot ${method} special file: ${display}`, "EINVAL")
+  }
+  return stat
+}
+
+function glob(params: Params): GlobResult {
+  const pattern = str(params, "pattern")
+  const root = params.root === undefined ? process.cwd() : str(params, "root")
+  const targetInput = params.path === undefined ? "." : str(params, "path")
+  const { resolved: searchDir, display } = resolveTarget(params, targetInput)
+  const hidden = params.hidden === true
+  const rawLimit = int(params, "limit") ?? DEFAULT_GLOB_LIMIT
+  if (rawLimit < 1) throw new HelperError("limit must be 1 or greater", "EINVAL")
+  const limit = Math.min(rawLimit, MAX_SEARCH_LIMIT)
+
+  const stat = checkTargetAccess(searchDir, display, "glob")
+  if (!stat.isDirectory()) throw new HelperError(`glob path is not a directory: ${display}`, "ENOTDIR")
+
+  const rg = which("rg")
+  const files: Array<{ resolvedPath: string; mtime: number }> = []
+  let truncated = false
+
+  if (rg) {
+    const args = ["--files", "--glob", pattern, "--color=never"]
+    if (hidden) args.push("--hidden", "--glob", "!.git")
+    args.push(".")
+    const res = spawnSync(rg, args, { cwd: searchDir, encoding: "utf8", maxBuffer: MAX_RG_BUFFER })
+    if (res.error) throw res.error
+    const lines = (res.stdout ?? "").split("\n").filter(Boolean)
+    const items: Array<{ resolvedPath: string; mtime: number }> = []
+    for (const line of lines) {
+      const rel = line.startsWith("./") ? line.slice(2) : line
+      const full = path.resolve(searchDir, rel)
+      let mtime = 0
+      try {
+        mtime = fs.statSync(full).mtimeMs
+      } catch {
+        continue
+      }
+      items.push({ resolvedPath: full, mtime })
+    }
+    items.sort((a, b) => b.mtime - a.mtime || a.resolvedPath.localeCompare(b.resolvedPath))
+    truncated = items.length > limit
+    files.push(...items.slice(0, limit))
+  } else {
+    const matcher = globToRegExp(pattern)
+    const walk = (dir: string, relBase: string) => {
+      let dirEntries: fs.Dirent[]
+      try {
+        dirEntries = fs.readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of dirEntries) {
+        if (entry.name === ".git") continue
+        if (!hidden && entry.name.startsWith(".")) continue
+        const rel = relBase ? `${relBase}/${entry.name}` : entry.name
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walk(full, rel)
+        } else if (entry.isFile() && matcher.test(rel)) {
+          let mtime = 0
+          try {
+            mtime = fs.statSync(full).mtimeMs
+          } catch {
+            continue
+          }
+          files.push({ resolvedPath: full, mtime })
+        }
+      }
+    }
+    walk(searchDir, "")
+    files.sort((a, b) => b.mtime - a.mtime || a.resolvedPath.localeCompare(b.resolvedPath))
+    if (files.length > limit) {
+      truncated = true
+      files.length = limit
+    }
+  }
+
+  const entries: GlobEntry[] = files.map(({ resolvedPath }) => ({
+    path: path.relative(root, resolvedPath) || ".",
+    resolvedPath,
+    type: "file",
+  }))
+  return { entries, truncated }
+}
+
+function grep(params: Params): GrepResult {
+  const pattern = str(params, "pattern")
+  const root = params.root === undefined ? process.cwd() : str(params, "root")
+  const targetInput = params.path === undefined ? "." : str(params, "path")
+  const { resolved: targetPath, display } = resolveTarget(params, targetInput)
+  const include = params.include === undefined ? undefined : str(params, "include")
+  const caseSensitive = params.caseSensitive !== false
+  const literal = params.literal === true
+  const rawLimit = int(params, "limit") ?? DEFAULT_GREP_LIMIT
+  if (rawLimit < 1) throw new HelperError("limit must be 1 or greater", "EINVAL")
+  const limit = Math.min(rawLimit, MAX_SEARCH_LIMIT)
+
+  const stat = checkTargetAccess(targetPath, display, "grep")
+  const rg = which("rg")
+  if (!rg) throw new HelperError("ripgrep (rg) is required for sandboxed grep", "ENOENT")
+
+  const args = ["--json", "--line-number", "--with-filename", "--color=never"]
+  if (!caseSensitive) args.push("--ignore-case")
+  if (literal) args.push("--fixed-strings")
+  if (include) args.push("--glob", include)
+  args.push("--", pattern, stat.isDirectory() ? "." : targetPath)
+
+  const res = spawnSync(rg, args, {
+    cwd: stat.isDirectory() ? targetPath : path.dirname(targetPath),
+    encoding: "utf8",
+    maxBuffer: MAX_RG_BUFFER,
+  })
+  if (res.error) throw res.error
+  if (res.status !== 0 && res.status !== 1 && !(res.stdout && res.stdout.includes('"type":"match"'))) {
+    const errText = (res.stderr ?? "").trim()
+    if (errText.includes("Operation not permitted") || errText.includes("Permission denied")) {
+      throw new HelperError(`Sandbox denied grep of ${display}: ${errText}`, "EPERM")
+    }
+    if (errText) throw new HelperError(errText, "EINVAL")
+  }
+
+  const all: GrepMatch[] = []
+  let truncated = false
+  for (const line of (res.stdout ?? "").split("\n")) {
+    if (!line) continue
+    let parsed: any
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (parsed?.type !== "match") continue
+    if (all.length >= limit) {
+      truncated = true
+      break
+    }
+    const rawFile: string | undefined = parsed.data?.path?.text
+    const lineNum: number | undefined = parsed.data?.line_number
+    const offset: number = typeof parsed.data?.absolute_offset === "number" ? parsed.data.absolute_offset : 0
+    const rawText: string = parsed.data?.lines?.text ?? ""
+    if (!rawFile || typeof lineNum !== "number") continue
+    const baseDir = stat.isDirectory() ? targetPath : path.dirname(targetPath)
+    const resolvedPath = path.isAbsolute(rawFile) ? rawFile : path.resolve(baseDir, rawFile)
+    const text = rawText.length > MAX_LINE_LENGTH ? rawText.slice(0, MAX_LINE_LENGTH) + "..." : rawText
+    const submatches = Array.isArray(parsed.data?.submatches)
+      ? parsed.data.submatches.map((sm: any) => ({
+          text: String(sm?.match?.text ?? ""),
+          start: Number(sm?.start ?? 0),
+          end: Number(sm?.end ?? 0),
+        }))
+      : []
+    all.push({
+      path: path.relative(root, resolvedPath) || ".",
+      resolvedPath,
+      line: lineNum,
+      offset,
+      text,
+      submatches,
+    })
+  }
+
+  return { matches: all, truncated }
+}
+
+function handle(method: string, params: Params): PingResult | ReadResult | EditResult | PlanResult | GlobResult | GrepResult {
   switch (method) {
     case "ping":
       return { pid: process.pid, cwd: process.cwd(), runtime: process.versions.bun ? "bun" : "node" }
@@ -498,6 +729,10 @@ function handle(method: string, params: Params): PingResult | ReadResult | EditR
       return write(params)
     case "patch":
       return patch(params)
+    case "glob":
+      return glob(params)
+    case "grep":
+      return grep(params)
     default:
       throw new HelperError(`unknown method ${method}`, "EINVAL")
   }

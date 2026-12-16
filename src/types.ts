@@ -60,3 +60,39 @@ export interface PlanResult {
   paths: string[]
   hashes: Record<string, string>
 }
+
+export interface GlobEntry {
+  path: string
+  resolvedPath: string
+  type: "file" | "directory"
+}
+
+export interface GlobResult {
+  entries: GlobEntry[]
+  truncated: boolean
+}
+
+export interface GrepSubmatch {
+  text: string
+  start: number
+  end: number
+}
+
+export interface GrepMatch {
+  path: string
+  resolvedPath: string
+  line: number
+  offset: number
+  text: string
+  submatches: GrepSubmatch[]
+}
+
+export interface GrepResult {
+  matches: GrepMatch[]
+  truncated: boolean
+}
+
+export interface WebfetchResult {
+  contentType: string
+  output: string
+}

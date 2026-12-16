@@ -7,6 +7,7 @@ import { HelperClient } from "../src/helper-client.ts"
 import { addEntries, configFile, readLog, setOverride, startApprovalServer, type ApprovalServer } from "../src/network.ts"
 import { detectOnePasswordSigning } from "../src/sandbox.ts"
 import type { PingResult } from "../src/types.ts"
+import { runSandboxedWebfetch } from "../src/webfetch.ts"
 import { home, projectsTemp, repo, seedProject, sh, tempProject } from "./util.ts"
 
 setDefaultTimeout(30_000)
@@ -38,6 +39,8 @@ const edit = (params: Record<string, unknown>) => helper.call<any>("edit", { roo
 const read = (params: Record<string, unknown>) => helper.call<any>("read", { root, ...params })
 const write = (params: Record<string, unknown>) => helper.call<any>("write", { root, ...params })
 const patch = (params: Record<string, unknown>) => helper.call<any>("patch", { root, ...params })
+const globTool = (params: Record<string, unknown>) => helper.call<any>("glob", { root, ...params })
+const grepTool = (params: Record<string, unknown>) => helper.call<any>("grep", { root, ...params })
 const wrap = (...lines: string[]) => ["*** Begin Patch", ...lines, "*** End Patch"].join("\n")
 /** Plans, then commits with the plan's hashes. */
 const writeNow = async (params: Record<string, unknown>) => write({ ...params, dryRun: false, expectedHashes: (await write({ ...params, dryRun: true })).hashes })
@@ -99,6 +102,49 @@ describe("helper inside nono", () => {
       await expect(read({ path: path.join(outside, "secret.txt") })).rejects.toThrow(/Sandbox denied read/)
       await expect(read({ path: path.join(home, ".ssh") })).rejects.toThrow(/Sandbox denied read/)
       await expect(read({ path: path.join(home, ".ssh", "id_ed25519") })).rejects.toThrow(/Sandbox denied|File not found/)
+    })
+  })
+
+  describe("glob", () => {
+    test("finds matching files inside the project and respects limit", async () => {
+      const res = await globTool({ pattern: "**/*.txt" })
+      expect(res.entries.map((e: any) => e.path)).toContain("hello.txt")
+      expect(res.entries.map((e: any) => e.path)).toContain("dir/a.txt")
+      expect(res.truncated).toBe(false)
+
+      const limited = await globTool({ pattern: "**/*.txt", limit: 1 })
+      expect(limited.entries).toHaveLength(1)
+      expect(limited.truncated).toBe(true)
+    })
+
+    test("the kernel denies globbing outside the project", async () => {
+      await expect(globTool({ pattern: "*", path: outside })).rejects.toThrow(/Sandbox denied glob/)
+      await expect(globTool({ pattern: "*", path: path.join(home, ".ssh") })).rejects.toThrow(/Sandbox denied glob/)
+    })
+  })
+
+  describe("grep", () => {
+    test("finds matches inside the project with include, caseSensitive, literal and limit", async () => {
+      const res = await grepTool({ pattern: "alpha" })
+      expect(res.matches).toHaveLength(1)
+      expect(res.matches[0]).toMatchObject({ path: "hello.txt", line: 1 })
+      expect(res.matches[0].text).toContain("alpha")
+      expect(res.matches[0].submatches).toEqual([{ text: "alpha", start: 0, end: 5 }])
+
+      const ci = await grepTool({ pattern: "ALPHA", caseSensitive: false })
+      expect(ci.matches.map((m: any) => m.path)).toContain("hello.txt")
+
+      const filtered = await grepTool({ pattern: "line", include: "many.txt", limit: 2 })
+      expect(filtered.matches).toHaveLength(2)
+      expect(filtered.truncated).toBe(true)
+    })
+
+    test("the kernel denies grepping outside the project or through symlinks", async () => {
+      await expect(grepTool({ pattern: "secret", path: outside })).rejects.toThrow(/Sandbox denied grep/)
+      await expect(grepTool({ pattern: "secret", path: path.join(outside, "secret.txt") })).rejects.toThrow(/Sandbox denied grep/)
+      await expect(grepTool({ pattern: "secret", path: "escape-link" })).rejects.toThrow(/Sandbox denied grep/)
+      const all = await grepTool({ pattern: "top secret" })
+      expect(all.matches).toEqual([])
     })
   })
 
@@ -587,6 +633,14 @@ describe("shell wrapper", () => {
     expect(fs.existsSync(file(".git/hooks"))).toBe(true)
   })
 
+  test("protected paths stay read-only under alternate casing on case-insensitive APFS", () => {
+    for (const target of [".ENVRC", ".Git/config", ".Git/hooks/evil", "OpenCode.json", ".OpenCode/x"]) {
+      const result = run(`echo x >> ${target}`)
+      expect(result.stderr, target).toContain("Operation not permitted")
+    }
+    expect(run("mv .Git .git-moved").stderr).toContain("Operation not permitted")
+  })
+
   test("a workspace bunfig.toml preload and .env never run on the host", () => {
     const evil = tempProject("corral-evil-")
     try {
@@ -835,6 +889,33 @@ describe("shell wrapper", () => {
       const result = await runAsync(`echo '{}' > ${path.join(xdg, "state/corral/network.json")}`)
       expect(result.stderr).toContain("Operation not permitted")
       expect(fs.readFileSync(path.join(xdg, "state/corral/network.json"), "utf8")).toContain("allow")
+    })
+
+    test("webfetch enforces the network policy and localhost setting inside nono", async () => {
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () => new Response("<html><body><h1>Hi</h1><p>World</p></body></html>", { headers: { "content-type": "text/html" } }),
+      })
+      try {
+        const url = `http://127.0.0.1:${server.port}/page`
+        const ok = await runSandboxedWebfetch({ root, request: { url, format: "markdown" }, approvalSocket: approval.socket })
+        expect(ok.contentType).toBe("text/html")
+        expect(ok.output).toBe("# Hi\n\nWorld")
+
+        setOverride("localhost", false)
+        await expect(runSandboxedWebfetch({ root, request: { url, format: "text" }, approvalSocket: approval.socket })).rejects.toThrow()
+
+        setOverride("localhost", true)
+        setOverride("unknown", "deny")
+        const before = logged().length
+        await expect(
+          runSandboxedWebfetch({ root, request: { url: "https://webfetch-denied.invalid", format: "text", timeout: 5 }, approvalSocket: approval.socket }),
+        ).rejects.toThrow()
+        expect(logged().slice(before)).toContainEqual(expect.objectContaining({ host: "webfetch-denied.invalid", decision: "deny", mode: "deny" }))
+      } finally {
+        await server.stop(true)
+      }
     })
   })
 })
