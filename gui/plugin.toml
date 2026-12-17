@@ -1,0 +1,51 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "corral"
+name = "Corral"
+version = "0.1.0"
+contract = "1.20"
+description = "Sandbox policy for commands and file tools the agent runs."
+os = ["macos"]
+capabilities = ["server-write"]
+
+[[settings_search]]
+id = "corral.scope"
+page = "corral"
+title = "Corral"
+description = "Sandbox policy for commands and file tools the agent runs."
+keywords = "network sandbox firewall hosts directories tools"
+
+[[settings_search]]
+id = "corral.preset"
+page = "corral"
+title = "Preset"
+keywords = "corral network sandbox hosts"
+
+[[settings_search]]
+id = "corral.unknown"
+page = "corral"
+title = "Other hosts"
+keywords = "corral network sandbox ask deny allow"
+
+[[settings_search]]
+id = "corral.localhost"
+page = "corral"
+title = "Localhost"
+keywords = "corral network sandbox loopback"
+
+[[settings_search]]
+id = "corral.filesystem"
+page = "corral"
+title = "Directories"
+keywords = "corral directories paths read write"
+
+[[settings_search]]
+id = "corral.tools"
+page = "corral"
+title = "CLI Tools"
+keywords = "corral cli tools aws glab gh kubectl terraform"
+
+[[settings_search]]
+id = "corral.logs"
+page = "corral"
+title = "Access Log"
+keywords = "corral access log decisions history"

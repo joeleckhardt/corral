@@ -103,11 +103,6 @@ async function shell(command: string, directory = project) {
 }
 
 beforeAll(async () => {
-  // The server reports a GUI only when the bundle exists.
-  if (!fs.existsSync(path.join(repo, "dist/gui-experimental.cjs"))) {
-    const build = spawnSync("bun", ["run", "build"], { cwd: repo, encoding: "utf8" })
-    if (build.status !== 0) throw new Error(`bun run build failed:\n${build.stdout}${build.stderr}`)
-  }
   seedProject(project)
   const verifyDir = path.join(state, "verify-tools")
   fs.mkdirSync(verifyDir, { recursive: true })

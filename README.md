@@ -6,20 +6,18 @@ OpenCode v2 plugin that runs the agent's shell commands and its built-in `read`,
 
 - macOS (the per-root read-only rules use macOS Seatbelt)
 - [`nono`](https://nono.sh) on `PATH` (or at `/opt/homebrew/bin/nono`, or configured via `nonoBin` / `CORRAL_NONO_BIN`)
-- OpenCode v2 (2.5.0 or newer for the Desktop UI)
-- `bun` (to build the Desktop UI bundle and run tests)
+- OpenCode v2 (2.6.0 or newer for the Desktop UI)
+- `bun` (to run the plugin and tests)
 
 ## Install
 
-Clone the repository and build the Desktop UI bundle:
+Clone the repository and install dependencies:
 
 ```sh
 git clone <repo-url> /path/to/corral
 cd /path/to/corral
-bun install && bun run build
+bun install
 ```
-
-Re-run `bun run build` after pulling updates to rebuild `dist/gui-experimental.cjs`. Without that file, the sandbox still works, but the Desktop UI will not appear.
 
 ## Enable in OpenCode
 
@@ -182,7 +180,6 @@ Changes take effect on the next command and for any new unknown hosts on running
 ## Development
 
 ```sh
-bun run build      # build the Desktop UI bundle (dist/gui-experimental.cjs)
-bun run typecheck  # TypeScript check
+bun run typecheck  # TypeScript check (server, tests, and GUI)
 bun test           # requires nono and opencode; e2e tests start a real `opencode serve`
 ```
