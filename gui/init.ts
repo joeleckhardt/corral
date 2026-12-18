@@ -124,10 +124,11 @@ function decisionBadgeVariant(decision: string): UiBadgeProps["variant"] {
 }
 
 export default plugin.defineWindow((ctx) => {
-  const { Server, Sessions, Dialog, Toast, Notifications, Workspace, I18n, System, Layout } = ctx.services
+  const { App, Server, Sessions, Dialog, Toast, Notifications, Workspace, I18n, System, Layout } = ctx.services
 
   const changed = ctx.CreateSignal()
   const askChanged = ctx.CreateSignal()
+  const statusChanged = ctx.CreateSignal()
 
   let tab: TabId = "network"
   let selected = "global"
@@ -389,9 +390,60 @@ export default plugin.defineWindow((ctx) => {
     activeAskId = null
   })
 
+  // Per-location active status probe --------------------------------------------------------------
+
+  const activeByLocation = new Map<string, boolean>()
+  const probingLocations = new Set<string>()
+
+  function locationKey(server: string | undefined, directory: string): string {
+    return `${server || ""}\0${directory}`
+  }
+
+  function currentLocation(): { server?: string; directory?: string } {
+    const routed = Sessions.Routed()
+    if (routed && routed.directory) return { server: routed.serverId, directory: routed.directory }
+    const route = App.Route()
+    if (route && route.directory) return { server: route.server, directory: route.directory }
+    return {}
+  }
+
+  function probeLocation(server: string | undefined, directory: string): void {
+    const key = locationKey(server, directory)
+    if (probingLocations.has(key)) return
+    probingLocations.add(key)
+    task.spawn(async () => {
+      try {
+        const opts: ServerRequestOptions = { directory }
+        if (server) opts.server = server
+        const res = await Server.RpcAsync("corral", "policy", { root: directory }, opts)
+        const next = Boolean(res.ok)
+        if (activeByLocation.get(key) !== next) {
+          activeByLocation.set(key, next)
+          statusChanged.Fire()
+        }
+      } catch {
+        if (activeByLocation.get(key) !== false) {
+          activeByLocation.set(key, false)
+          statusChanged.Fire()
+        }
+      } finally {
+        probingLocations.delete(key)
+      }
+    })
+  }
+
+  function activeForCurrentLocation(): boolean | undefined {
+    const loc = currentLocation()
+    if (!loc.directory) return undefined
+    const key = locationKey(loc.server, loc.directory)
+    const cached = activeByLocation.get(key)
+    if (cached === undefined) probeLocation(loc.server, loc.directory)
+    return cached
+  }
+
   // Always-visible titlebar status item -----------------------------------------------------------
 
-  ctx.AddTitlebarItem({
+  const titlebarItem = ctx.AddTitlebarItem({
     id: "status",
     alwaysInTitlebar: true,
     show: () => {
@@ -402,6 +454,14 @@ export default plugin.defineWindow((ctx) => {
           title: I18n.T("titlebar.pending", { count: pending }),
           icon: "shield",
           pressed: Dialog.IsOpen("ask"),
+        }
+      }
+      const active = activeForCurrentLocation()
+      if (active === false) {
+        return {
+          label: I18n.T("titlebar.off"),
+          title: I18n.T("titlebar.inactive"),
+          icon: "circle-ban-sign",
         }
       }
       return {
@@ -422,6 +482,21 @@ export default plugin.defineWindow((ctx) => {
       Layout.OpenSettings("corral")
     },
   })
+
+  const refreshCurrentLocationStatus = () => {
+    const loc = currentLocation()
+    if (loc.directory) probeLocation(loc.server, loc.directory)
+    titlebarItem.Refresh()
+  }
+
+  Sessions.RoutedChanged.Connect(refreshCurrentLocationStatus)
+  App.RouteChanged.Connect(refreshCurrentLocationStatus)
+  Server.Connected.Connect((connected) => {
+    if (!connected) return
+    activeByLocation.clear()
+    refreshCurrentLocationStatus()
+  })
+  statusChanged.Connect(() => titlebarItem.Refresh())
 
   // Approval modal dialog -------------------------------------------------------------------------
 

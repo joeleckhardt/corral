@@ -111,6 +111,8 @@
   "log.selectedActions": "Selected entry",
   "log.rowHint": "Select a row to allow or deny its host or tool.",
   "titlebar.open": "Open Corral settings",
+  "titlebar.off": "Corral off",
+  "titlebar.inactive": "Corral is disabled for this project — click to open settings",
   "titlebar.pending.one": "{{count}} pending approval",
   "titlebar.pending.other": "{{count}} pending approvals"
 }
