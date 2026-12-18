@@ -12,4 +12,4 @@ function dir(override: string, name: string, fallback: string): string {
 export const configDir = () => dir("CORRAL_CONFIG_DIR", "XDG_CONFIG_HOME", ".config")
 export const stateDir = () => dir("CORRAL_STATE_DIR", "XDG_STATE_HOME", ".local/state")
 
-export const POLICY_NAME = "network.json"
+export const POLICY_NAME = "policy.json"

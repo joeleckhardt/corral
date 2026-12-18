@@ -816,7 +816,7 @@ describe("shell wrapper", () => {
       await approval.close()
       fs.rmSync(path.join(xdg, "state"), { recursive: true, force: true })
     })
-    beforeEach(() => fs.rmSync(path.join(xdg, "state/corral/network.json"), { force: true }))
+    beforeEach(() => fs.rmSync(path.join(xdg, "state/corral/policy.json"), { force: true }))
 
     // spawnSync would block the approval server and the test's own HTTP server.
     const runAsync = (command: string, env: Record<string, string> = {}) =>
@@ -915,9 +915,9 @@ describe("shell wrapper", () => {
 
     test("the sandbox cannot write the overrides file", async () => {
       setOverride("unknown", "allow")
-      const result = await runAsync(`echo '{}' > ${path.join(xdg, "state/corral/network.json")}`)
+      const result = await runAsync(`echo '{}' > ${path.join(xdg, "state/corral/policy.json")}`)
       expect(result.stderr).toContain("Operation not permitted")
-      expect(fs.readFileSync(path.join(xdg, "state/corral/network.json"), "utf8")).toContain("allow")
+      expect(fs.readFileSync(path.join(xdg, "state/corral/policy.json"), "utf8")).toContain("allow")
     })
 
     test("webfetch enforces the network policy and localhost setting inside nono", async () => {
@@ -1080,7 +1080,7 @@ describe("mcp wrapper", () => {
     }
     fs.rmSync(xdg, { recursive: true, force: true })
   })
-  beforeEach(() => fs.rmSync(path.join(xdg, "state/corral/network.json"), { force: true }))
+  beforeEach(() => fs.rmSync(path.join(xdg, "state/corral/policy.json"), { force: true }))
 
   const wrap = (command: string, env: Record<string, string> = {}, name = "srv") =>
     spawnSync(corral, ["mcp-wrap", "--", "/bin/sh", "-c", command], {
@@ -1150,7 +1150,7 @@ describe("mcp wrapper", () => {
     expect(wrap("echo SHOULD-NOT-RUN", {}, "").status).toBe(126)
     expect(spawnSync(corral, ["mcp-wrap"], { cwd: root, encoding: "utf8", env: { ...baseEnv, CORRAL_ROOT: root, CORRAL_MCP_NAME: "srv" } }).status).toBe(126)
     fs.mkdirSync(path.join(xdg, "state/corral"), { recursive: true })
-    fs.writeFileSync(path.join(xdg, "state/corral/network.json"), "{nope")
+    fs.writeFileSync(path.join(xdg, "state/corral/policy.json"), "{nope")
     const broken = wrap("echo SHOULD-NOT-RUN")
     expect(broken.status).toBe(126)
     expect(broken.stdout).toBe("")

@@ -39,7 +39,7 @@ export type Overrides = Partial<Policy>
 
 export const configFile = () => path.join(configDir(), POLICY_NAME)
 export const overridesFile = () => path.join(stateDir(), POLICY_NAME)
-export const logFile = () => path.join(stateDir(), "network-log.jsonl")
+export const logFile = () => path.join(stateDir(), "access-log.jsonl")
 
 function normalizeRoot(root: string): string {
   try {

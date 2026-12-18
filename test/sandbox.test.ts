@@ -223,7 +223,7 @@ describe("seatbelt rules", () => {
     const real = path.join(base, "policy.json")
     fs.writeFileSync(real, "{}")
     fs.mkdirSync(path.join(base, "config"))
-    fs.symlinkSync(real, path.join(base, "config/network.json"))
+    fs.symlinkSync(real, path.join(base, "config/policy.json"))
     const saved = process.env.CORRAL_CONFIG_DIR
     process.env.CORRAL_CONFIG_DIR = path.join(base, "config")
     try {

@@ -160,8 +160,8 @@ describe("opencode serve + corral", () => {
 
   test("the corral rpc returns the default policy for the scratch XDG dirs", async () => {
     const { output } = await api<{ output: any }>("POST", "/api/rpc/corral/policy", { input: {} })
-    expect(output.configFile).toBe(path.join(state, "config/corral/network.json"))
-    expect(output.overridesFile).toBe(path.join(state, "state/corral/network.json"))
+    expect(output.configFile).toBe(path.join(state, "config/corral/policy.json"))
+    expect(output.overridesFile).toBe(path.join(state, "state/corral/policy.json"))
     expect(output.merged).toEqual({
       preset: "developer",
       allow: [],

@@ -92,8 +92,8 @@ Sandboxed shell commands route network access through nono's proxy. Known hosts 
 
 Policy is loaded from optional JSON files (all fields optional):
 
-- `~/.config/corral/network.json` — static config you manage yourself (read-only symlinks such as Nix/Home Manager work). Honours `$XDG_CONFIG_HOME`.
-- `~/.local/state/corral/network.json` — global mutable overrides edited by `corral net` and OpenCode Desktop. Honours `$XDG_STATE_HOME`. Decisions are logged to `network-log.jsonl` next to it.
+- `~/.config/corral/policy.json` — static config you manage yourself (read-only symlinks such as Nix/Home Manager work). Honours `$XDG_CONFIG_HOME`.
+- `~/.local/state/corral/policy.json` — global mutable overrides edited by `corral net` and OpenCode Desktop. Honours `$XDG_STATE_HOME`. Decisions are logged to `access-log.jsonl` next to it.
 - `~/.local/state/corral/projects/<hash>.json` — per-project overrides edited by `corral net --project` and OpenCode Desktop. Lists are merged on top of global/config; scalar fields (`preset`, `unknown`, `localhost`) override global values when set.
 
 ```json
@@ -133,7 +133,7 @@ In **Settings → Corral** (when corral is loaded globally), the page is split i
 
 When **Other hosts**, a mediated **CLI tool**, **execute** or **websearch** is set to **Ask**, reaching an unknown host or invoking that tool opens an approval dialog in every Desktop window (and sends a system notification if the app is in the background) with choices: **Deny**, **Allow once**, **Allow for this command**, **Allow for this project**, **Always allow**, and **Always deny**.
 
-All UI edits write to `~/.local/state/corral/network.json` (global) or `~/.local/state/corral/projects/<hash>.json` (per project), the same files `corral net` uses. The plugin's RPC requires the OpenCode server password, which sandboxed processes do not have, so the agent cannot answer its own prompts or modify policy.
+All UI edits write to `~/.local/state/corral/policy.json` (global) or `~/.local/state/corral/projects/<hash>.json` (per project), the same files `corral net` uses. The plugin's RPC requires the OpenCode server password, which sandboxed processes do not have, so the agent cannot answer its own prompts or modify policy.
 
 ### Managing from the CLI
 

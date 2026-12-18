@@ -529,19 +529,19 @@ describe("mcp transform", () => {
       setMcpOverride("loop", "host")
       expect(transform(servers).loop!.disabled).toBeUndefined()
     } finally {
-      fs.rmSync(path.join(stateDir(), "network.json"), { force: true })
+      fs.rmSync(path.join(stateDir(), "policy.json"), { force: true })
     }
   })
 
   test("unreadable policy disables every server", () => {
     fs.mkdirSync(stateDir(), { recursive: true })
-    fs.writeFileSync(path.join(stateDir(), "network.json"), "{nope")
+    fs.writeFileSync(path.join(stateDir(), "policy.json"), "{nope")
     try {
       const out = transform({ gh: local(), r: { type: "remote", url: "https://example.com" } })
       expect(out.gh!.disabled).toBe(true)
       expect(out.r!.disabled).toBe(true)
     } finally {
-      fs.rmSync(path.join(stateDir(), "network.json"), { force: true })
+      fs.rmSync(path.join(stateDir(), "policy.json"), { force: true })
     }
   })
 
@@ -681,11 +681,11 @@ describe("execute and websearch gating", () => {
   })
 
   test("an unreadable policy blocks the call", async () => {
-    fs.writeFileSync(path.join(stateDir(), "network.json"), "{nope")
+    fs.writeFileSync(path.join(stateDir(), "policy.json"), "{nope")
     try {
       await expect(call("websearch", { query: "q" })).rejects.toMatchObject({ _tag: "Tool.Error" })
     } finally {
-      fs.rmSync(path.join(stateDir(), "network.json"), { force: true })
+      fs.rmSync(path.join(stateDir(), "policy.json"), { force: true })
     }
   })
 })
