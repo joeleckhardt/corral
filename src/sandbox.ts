@@ -497,6 +497,7 @@ export function buildCommandPolicies(input: {
 }): Record<string, unknown> | undefined {
   const commands: Record<string, unknown> = {}
   const home = input.home ?? os.homedir()
+  const root = realpathIfExists(input.root) ?? input.root
   const runtimeReadDirs = expandExistingDirs(["/nix", "/opt/homebrew", "/usr/local", "$HOME/.nix-profile", "$HOME/.local/share/mise"], home)
 
   if (input.signing) {
@@ -504,6 +505,9 @@ export function buildCommandPolicies(input: {
     Object.assign(commands, (op as { commands: Record<string, unknown> }).commands)
   }
 
+  // A mediated command's sub-sandbox does not inherit the session's seatbelt denies (verified with nono 0.83:
+  // it could write `.git/hooks` and `.opencode`), so the same protected-path rules are applied to each of them.
+  let seatbeltRules: string[] | undefined
   let needsApprovalBackend = false
   for (const [name, mode] of Object.entries(input.tools ?? {})) {
     if (name === "op-ssh-sign") continue
@@ -512,7 +516,7 @@ export function buildCommandPolicies(input: {
     const executable = realpathIfExists(found) ?? found
     if (UNSAFE_PATH.test(executable) || !isRegularExecutable(executable)) continue
     // nono rejects mediated executables that live inside a writable path of the session sandbox.
-    if (executable === input.root || executable.startsWith(input.root + path.sep)) continue
+    if (executable === root || executable.startsWith(root + path.sep)) continue
 
     const preset = PRESET_BY_NAME.get(name)
     const fsRead = [".", "/tmp", "$TMPDIR", ...runtimeReadDirs, ...(input.readDirs ?? []), ...expandExistingDirs(preset?.fsRead ?? [], home)]
@@ -524,13 +528,14 @@ export function buildCommandPolicies(input: {
 
     // Route mediated tool traffic through nono's proxy (never allow_all) so session deny_domain rules always apply.
     // Domains are derived from the user's network policy plus any preset-specific service domains.
+    // An empty `allow_domain` blocks all egress (verified with nono 0.83); `{ block: true }` is not valid here.
     const domains = new Set<string>(input.networkPolicy?.allow ?? [])
     for (const d of preset?.allowDomains ?? []) domains.add(d)
-    if (input.networkPolicy?.unknown === "allow" || (!preset?.allowDomains?.length && domains.size === 0)) {
-      domains.add("*")
-    }
-    const cmdNet: Record<string, unknown> = { allow_domain: [...domains] }
-    sandbox.network = cmdNet
+    if (input.networkPolicy?.unknown === "allow") domains.add("*")
+    sandbox.network = { allow_domain: [...domains] }
+
+    seatbeltRules ??= buildSeatbeltRules(root, resolveGitCommonDir(root))
+    sandbox.unsafe_macos_seatbelt_rules = seatbeltRules
 
     if (preset?.keychainAccess) sandbox.keychain_access = preset.keychainAccess
     if (preset?.allowEnv?.length) sandbox.environment = { allow_vars: ["*", ...preset.allowEnv] }
@@ -664,13 +669,15 @@ export function buildNonoCommand(input: {
   network: Record<string, unknown>
   /** Optional `command_policies` section (e.g. mediated 1Password signing or CLI tools). */
   commandPolicies?: Record<string, unknown>
+  /** `none` grants nothing inside `root` (and its git common dir); the root is still validated. Defaults to `readwrite`. */
+  rootAccess?: "readwrite" | "none"
   options?: SandboxOptions
 }): NonoCommand {
   const options = input.options ?? {}
   if (process.platform !== "darwin") throw new CorralError("corral only supports macOS")
   const bin = findNono(options)
   const root = validateRoot(input.root, options)
-  const gitCommonDir = resolveGitCommonDir(root)
+  const gitCommonDir = input.rootAccess === "none" ? null : resolveGitCommonDir(root)
   const profilePath = writeRuntimeProfile(root, gitCommonDir, input.network, input.commandPolicies, {
     readDirs: input.readDirs,
     writeDirs: input.writeDirs,
@@ -686,8 +693,7 @@ export function buildNonoCommand(input: {
       "--profile",
       profilePath,
       ...(input.readFiles ?? []).flatMap((file) => ["--read-file", file]),
-      "--allow",
-      root,
+      ...(input.rootAccess === "none" ? [] : ["--allow", root]),
       ...(gitCommonDir ? ["--allow", gitCommonDir] : []),
       "--",
       input.command,

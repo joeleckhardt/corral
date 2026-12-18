@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import {
   appendGitConfigEnv,
+  buildCommandPolicies,
   buildNonoCommand,
   buildOnePasswordCommandPolicies,
   buildSeatbeltRules,
@@ -17,7 +18,7 @@ import {
   validateRoot,
 } from "../src/sandbox.ts"
 import { configDir, stateDir } from "../src/xdg.ts"
-import { home, sh, tempProject } from "./util.ts"
+import { home, projectsTemp, sh, tempProject } from "./util.ts"
 
 const network = { block: true }
 const cleanup: string[] = []
@@ -265,6 +266,64 @@ describe("nono profile", () => {
   test("fails closed for invalid roots and a missing nono", () => {
     expect(() => buildNonoCommand({ root: "/", command: "/bin/sh", network })).toThrow(CorralError)
     expect(() => buildNonoCommand({ root: scratch(), command: "/bin/sh", network, options: { nonoBin: "/nonexistent/nono" } })).toThrow(/nono not found/)
+  })
+})
+
+describe("rootAccess none", () => {
+  test("grants nothing inside the root but still validates it", () => {
+    const dir = scratch()
+    sh(dir, "git init -q .")
+    const args = buildNonoCommand({ root: dir, command: "/bin/sh", network, rootAccess: "none" }).args
+    expect(args).not.toContain("--allow")
+    expect(buildNonoCommand({ root: dir, command: "/bin/sh", network }).args).toContain("--allow")
+    expect(() => buildNonoCommand({ root: "/", command: "/bin/sh", network, rootAccess: "none" })).toThrow(CorralError)
+  })
+
+  test("a sandboxed process cannot write to the root", () => {
+    const dir = projectsTemp()
+    cleanup.push(dir)
+    const command = buildNonoCommand({
+      root: dir,
+      command: "/bin/sh",
+      args: ["-c", `echo x > ${dir}/probe`],
+      network,
+      rootAccess: "none",
+    })
+    const result = spawnSync(command.bin, command.args, { cwd: packageRoot, encoding: "utf8" })
+    expect(result.stderr).toContain("Operation not permitted")
+    expect(fs.existsSync(path.join(dir, "probe"))).toBe(false)
+  })
+})
+
+describe("buildCommandPolicies", () => {
+  const sandboxOf = (policies: Record<string, any> | undefined) => policies?.commands.sh.from.session.sandbox
+  const build = (networkPolicy: { allow: string[]; unknown: "allow" | "ask" | "deny"; localhost: boolean }) =>
+    sandboxOf(buildCommandPolicies({ root: scratch(), tools: { sh: "allow" }, networkPolicy }))
+
+  test("only unknown=allow opens every domain", () => {
+    expect(build({ allow: [], unknown: "allow", localhost: false }).network.allow_domain).toEqual(["*"])
+    expect(build({ allow: ["a.com"], unknown: "allow", localhost: false }).network.allow_domain).toEqual(["a.com", "*"])
+  })
+
+  test("ask and deny never fall back to every domain", () => {
+    expect(build({ allow: [], unknown: "ask", localhost: false }).network.allow_domain).toEqual([])
+    expect(build({ allow: [], unknown: "deny", localhost: false }).network.allow_domain).toEqual([])
+    expect(build({ allow: ["a.com"], unknown: "deny", localhost: false }).network.allow_domain).toEqual(["a.com"])
+  })
+
+  test("the sub-sandbox keeps the project's protected paths read-only", () => {
+    const dir = scratch()
+    sh(dir, "git init -q .")
+    const sandbox = sandboxOf(buildCommandPolicies({ root: dir, tools: { sh: "allow" } }))
+    expect(sandbox.unsafe_macos_seatbelt_rules).toEqual(buildSeatbeltRules(dir))
+    expect(sandbox.unsafe_macos_seatbelt_rules).toContain(`(deny file-write* (subpath ${JSON.stringify(path.join(dir, ".git/hooks"))}))`)
+  })
+
+  test("generated profile validates with nono", () => {
+    const dir = scratch()
+    const commandPolicies = buildCommandPolicies({ root: dir, tools: { sh: "allow" } })
+    const command = buildNonoCommand({ root: dir, command: "/bin/sh", network, commandPolicies })
+    expect(spawnSync(command.bin, ["profile", "validate", command.profilePath], { encoding: "utf8" }).status).toBe(0)
   })
 })
 

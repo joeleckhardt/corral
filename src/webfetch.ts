@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
 import { loadPolicy, nonoNetwork } from "./network.ts"
 import { resolveRuntime } from "./runtime.ts"
-import { buildNonoCommand, CorralError, scrubEnv, type SandboxOptions } from "./sandbox.ts"
+import { buildNonoCommand, CorralError, packageRoot, scrubEnv, type SandboxOptions } from "./sandbox.ts"
 import type { WebfetchResult } from "./types.ts"
 
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024
@@ -215,6 +215,7 @@ export async function runSandboxedWebfetch(input: {
     args: runtime.args,
     readFiles: [runtime.command],
     network: nonoNetwork(loadPolicy(input.root), input.approvalSocket),
+    rootAccess: "none",
     options: input.options,
   })
   const env = { ...scrubEnv(process.env), ...runtime.env }
@@ -233,7 +234,7 @@ export async function runSandboxedWebfetch(input: {
 
   return new Promise<WebfetchResult>((resolve, reject) => {
     if (input.signal?.aborted) return reject(new CorralError("webfetch was aborted"))
-    const child = spawn(nono.bin, nono.args, { cwd: nono.root, env, stdio: ["pipe", "pipe", "pipe"] })
+    const child = spawn(nono.bin, nono.args, { cwd: packageRoot, env, stdio: ["pipe", "pipe", "pipe"] })
     let stdout = ""
     let stderr = ""
     let settled = false
