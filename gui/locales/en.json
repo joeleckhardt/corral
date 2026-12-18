@@ -99,5 +99,18 @@
   "mcp.mode.deny": "Deny",
   "log.none": "No decisions yet",
   "log.allow": "Allow",
-  "log.deny": "Deny"
+  "log.deny": "Deny",
+  "log.col.time": "Time",
+  "log.col.kind": "Kind",
+  "log.col.target": "Target",
+  "log.col.decision": "Decision",
+  "log.col.project": "Project",
+  "log.kind.network": "Network",
+  "log.kind.command": "CLI tool",
+  "log.kind.tool": "Built-in",
+  "log.selectedActions": "Selected entry",
+  "log.rowHint": "Select a row to allow or deny its host or tool.",
+  "titlebar.open": "Open Corral settings",
+  "titlebar.pending.one": "{{count}} pending approval",
+  "titlebar.pending.other": "{{count}} pending approvals"
 }

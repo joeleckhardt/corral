@@ -1,93 +1,107 @@
-"use strict"
+import plugin from "@opencode/plugin"
+import ui from "@opencode/ui"
+import { basename, formatCommand, isConcreteHost } from "./util"
 
-const plugin = require("@opencode/plugin")
-const ui = require("@opencode/ui")
-const { isConcreteHost, basename, formatCommand } = require("./util")
-
-const PRESETS = ["none", "minimal", "developer", "claude-code", "codex", "opencode", "enterprise"]
-const UNKNOWN = ["allow", "ask", "deny"]
-const TOOL_MODES = ["allow", "ask", "deny"]
-const MCP_MODES = ["sandbox", "host", "deny"]
-const BUILTIN_TOOLS = ["execute", "websearch"]
+const PRESETS = ["none", "minimal", "developer", "claude-code", "codex", "opencode", "enterprise"] as const
+const UNKNOWN = ["allow", "ask", "deny"] as const
+const TOOL_MODES = ["allow", "ask", "deny"] as const
+const MCP_MODES = ["sandbox", "host", "deny"] as const
+const BUILTIN_TOOLS = ["execute", "websearch"] as const
 const LOG_COUNT = 100
 const INHERIT_VALUE = "__inherit__"
 const DEFAULT_VALUE = "__default__"
 
-/**
- * @typedef {"allow_once" | "allow_session" | "allow_project" | "always_allow" | "deny" | "deny_project" | "always_deny"} Decision
- * @typedef {"allow" | "ask" | "deny"} ToolMode
- * @typedef {"sandbox" | "host" | "deny"} McpMode
- * @typedef {"network" | "filesystem" | "tools" | "logs"} TabId
- * @typedef {{
- *   id: string,
- *   kind?: "network" | "command" | "tool",
- *   root: string,
- *   host?: string,
- *   port?: number,
- *   command?: string,
- *   args?: string[],
- *   expires: number,
- * }} AskEvent
- * @typedef {{
- *   ask: AskEvent,
- *   directory?: string,
- *   serverId?: string,
- *   answered: boolean,
- *   busy: boolean,
- *   timer?: TaskHandle,
- * }} PendingAsk
- * @typedef {{
- *   preset?: string,
- *   allow?: string[],
- *   deny?: string[],
- *   unknown?: "allow" | "ask" | "deny",
- *   localhost?: boolean,
- *   readDirs?: string[],
- *   writeDirs?: string[],
- *   tools?: Record<string, ToolMode>,
- *   mcp?: Record<string, McpMode>,
- *   execute?: ToolMode,
- *   websearch?: ToolMode,
- * }} PolicyFields
- * @typedef {{
- *   root?: string,
- *   config: PolicyFields,
- *   overrides: PolicyFields,
- *   projectOverrides: PolicyFields,
- *   merged: Required<PolicyFields>,
- *   toolPresets?: Array<{ name: string, description: string, installed: boolean }>,
- *   sandboxPaths?: Array<{ path: string, access: "readwrite" | "readonly" | "denied", reason: string }>,
- *   mcpServers?: Array<{ name: string, type: "local" | "remote", url?: string }>,
- * }} PolicyResult
- * @typedef {{
- *   kind?: "network" | "command" | "tool",
- *   time: string,
- *   decision: string,
- *   host?: string,
- *   port?: number,
- *   command?: string,
- *   args?: string[],
- *   root: string,
- *   mode: string,
- * }} LogEntry
- */
+type Decision = "allow_once" | "allow_session" | "allow_project" | "always_allow" | "deny" | "deny_project" | "always_deny"
+type ToolMode = (typeof TOOL_MODES)[number]
+type McpMode = (typeof MCP_MODES)[number]
+type TabId = "network" | "filesystem" | "tools" | "logs"
+type LogFilter = "all" | "network" | "command" | "tool"
+type LogSortKey = "time" | "kind" | "target" | "decision" | "project"
+type SortDir = "asc" | "desc"
 
-/**
- * @param {ServerResponse} res
- * @returns {string}
- */
-function rpcError(res) {
+interface AskEvent {
+  id: string
+  kind?: "network" | "command" | "tool"
+  root: string
+  host?: string
+  port?: number
+  command?: string
+  args?: string[]
+  expires: number
+}
+
+interface PendingAsk {
+  ask: AskEvent
+  directory?: string
+  serverId?: string
+  answered: boolean
+  busy: boolean
+  timer?: TaskHandle
+}
+
+interface PolicyFields {
+  preset?: string
+  allow?: string[]
+  deny?: string[]
+  unknown?: "allow" | "ask" | "deny"
+  localhost?: boolean
+  readDirs?: string[]
+  writeDirs?: string[]
+  tools?: Record<string, ToolMode>
+  mcp?: Record<string, McpMode>
+  execute?: ToolMode
+  websearch?: ToolMode
+}
+
+interface SandboxPathEntry {
+  path: string
+  access: "readwrite" | "readonly" | "denied"
+  reason: string
+}
+
+interface PolicyResult {
+  root?: string
+  config: PolicyFields
+  overrides: PolicyFields
+  projectOverrides: PolicyFields
+  merged: Required<PolicyFields>
+  toolPresets?: Array<{ name: string; description: string; installed: boolean }>
+  sandboxPaths?: SandboxPathEntry[]
+  mcpServers?: Array<{ name: string; type: "local" | "remote"; url?: string }>
+}
+
+interface LogEntry {
+  kind?: "network" | "command" | "tool"
+  time: string
+  decision: string
+  host?: string
+  port?: number
+  command?: string
+  args?: string[]
+  root: string
+  mode: string
+}
+
+interface HotState {
+  tab?: TabId
+  selected?: string
+  selectedInitialized?: boolean
+  customToolMode?: ToolMode
+  customMcpMode?: McpMode
+  logFilter?: LogFilter
+  logSortKey?: LogSortKey
+  logSortDir?: SortDir
+  effectivePathsOpen?: boolean
+}
+
+function rpcError(res: ServerResponse): string {
   if (res.json && typeof res.json.message === "string") return res.json.message
   if (res.error) return res.error
   if (res.text) return res.text
   return `RPC failed (status ${res.status})`
 }
 
-/**
- * @param {string | undefined} target
- * @returns {TabId | null}
- */
-function targetTab(target) {
+function targetTab(target: string | undefined): TabId | null {
   if (target === "corral.filesystem") return "filesystem"
   if (target === "corral.tools" || target === "corral.mcp" || target === "corral.builtin") return "tools"
   if (target === "corral.logs") return "logs"
@@ -95,30 +109,40 @@ function targetTab(target) {
   return null
 }
 
-module.exports = plugin.defineWindow((ctx) => {
-  const { Server, Sessions, Dialog, Toast, Notifications, Workspace, I18n, System } = ctx.services
+function accessBadgeProps(access: SandboxPathEntry["access"]): Pick<UiBadgeProps, "variant" | "icon"> {
+  if (access === "denied") return { variant: "danger", icon: "circle-ban-sign" }
+  if (access === "readonly") return { variant: "subtle", icon: "lock" }
+  return { variant: "success", icon: "circle-check" }
+}
+
+function decisionBadgeVariant(decision: string): UiBadgeProps["variant"] {
+  const lower = decision.toLowerCase()
+  if (lower.includes("deny") || lower.includes("block")) return "danger"
+  if (lower.includes("allow")) return "success"
+  if (lower.includes("ask") || lower.includes("expire")) return "warning"
+  return "neutral"
+}
+
+export default plugin.defineWindow((ctx) => {
+  const { Server, Sessions, Dialog, Toast, Notifications, Workspace, I18n, System, Layout } = ctx.services
 
   const changed = ctx.CreateSignal()
   const askChanged = ctx.CreateSignal()
 
-  /** @type {TabId} */
-  let tab = "network"
-  /** @type {string} */
+  let tab: TabId = "network"
   let selected = "global"
   let selectedInitialized = false
-  /** @type {PolicyResult | null} */
-  let policy = null
-  /** @type {LogEntry[]} */
-  let log = []
+  let policy: PolicyResult | null = null
+  let log: LogEntry[] = []
   let error = ""
-  /** @type {ToolMode} */
-  let customToolMode = "ask"
-  /** @type {"all" | "network" | "command" | "tool"} */
-  let logFilter = "all"
-  /** @type {McpMode} */
-  let customMcpMode = "sandbox"
-  /** @type {string | undefined} */
-  let lastTarget = undefined
+  let customToolMode: ToolMode = "ask"
+  let logFilter: LogFilter = "all"
+  let logSortKey: LogSortKey = "time"
+  let logSortDir: SortDir = "desc"
+  let selectedLogKey: string | undefined = undefined
+  let effectivePathsOpen = false
+  let customMcpMode: McpMode = "sandbox"
+  let lastTarget: string | undefined = undefined
   let loadedOnce = false
 
   const allowHostEditor = ctx.CreateEditor("")
@@ -129,8 +153,18 @@ module.exports = plugin.defineWindow((ctx) => {
   const customMcpEditor = ctx.CreateEditor("")
 
   ctx.BindHotState(
-    () => ({ tab, selected, selectedInitialized, customToolMode, customMcpMode, logFilter }),
-    (state) => {
+    (): HotState => ({
+      tab,
+      selected,
+      selectedInitialized,
+      customToolMode,
+      customMcpMode,
+      logFilter,
+      logSortKey,
+      logSortDir,
+      effectivePathsOpen,
+    }),
+    (state: HotState | undefined) => {
       if (!state || typeof state !== "object") return
       if (state.tab) tab = state.tab
       if (typeof state.selected === "string") selected = state.selected
@@ -138,28 +172,22 @@ module.exports = plugin.defineWindow((ctx) => {
       if (state.customToolMode) customToolMode = state.customToolMode
       if (state.customMcpMode) customMcpMode = state.customMcpMode
       if (state.logFilter) logFilter = state.logFilter
+      if (state.logSortKey) logSortKey = state.logSortKey
+      if (state.logSortDir) logSortDir = state.logSortDir
+      if (typeof state.effectivePathsOpen === "boolean") effectivePathsOpen = state.effectivePathsOpen
     },
   )
 
-  /**
-   * @param {string} method
-   * @param {Record<string, any>} input
-   * @param {ServerRequestOptions} [options]
-   * @returns {Promise<any>}
-   */
-  async function rpc(method, input, options) {
+  async function rpc(method: string, input: Record<string, unknown>, options?: ServerRequestOptions): Promise<any> {
     const res = await Server.RpcAsync("corral", method, input, options)
     if (!res.ok) throw new Error(rpcError(res))
     if (res.json && typeof res.json === "object" && "output" in res.json) return res.json.output
     return res.json
   }
 
-  /** @returns {string[]} */
-  function availableRoots() {
-    /** @type {Set<string>} */
-    const seen = new Set()
-    /** @param {string | undefined} dir */
-    const add = (dir) => {
+  function availableRoots(): string[] {
+    const seen = new Set<string>()
+    const add = (dir?: string) => {
       if (dir && dir.startsWith("/") && dir !== "/") seen.add(dir)
     }
     const routed = Sessions.Routed()
@@ -170,23 +198,19 @@ module.exports = plugin.defineWindow((ctx) => {
     return [...seen]
   }
 
-  /** @returns {"global" | "project"} */
-  function activeScope() {
+  function activeScope(): "global" | "project" {
     return selected === "global" ? "global" : "project"
   }
 
-  /** @returns {string | undefined} */
-  function selectedRoot() {
+  function selectedRoot(): string | undefined {
     return selected === "global" ? undefined : selected
   }
 
-  /** @returns {boolean} */
-  function isProject() {
+  function isProject(): boolean {
     return activeScope() === "project"
   }
 
-  /** @param {string} [targetRoot] */
-  async function refresh(targetRoot) {
+  async function refresh(targetRoot?: string): Promise<void> {
     try {
       const rootArg = targetRoot !== undefined ? targetRoot : selectedRoot()
       const [next, recent] = await Promise.all([
@@ -202,11 +226,7 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire()
   }
 
-  /**
-   * @param {Record<string, any>} patch
-   * @returns {Promise<boolean>}
-   */
-  async function update(patch) {
+  async function update(patch: Record<string, unknown>): Promise<boolean> {
     try {
       const rootArg = selectedRoot()
       const body = Object.assign({ scope: activeScope() }, rootArg ? { root: rootArg } : {}, patch)
@@ -222,47 +242,33 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  /**
-   * @param {"allow" | "deny"} list
-   * @param {string} name
-   */
-  const addHost = (list, name) => update({ add: { list, hosts: [name] } })
-  /** @param {string} name */
-  const removeHost = (name) => update({ forget: [name] })
-  /**
-   * @param {"read" | "write"} access
-   * @param {string} dir
-   */
-  const addDir = (access, dir) => update({ addDir: { access, dirs: [dir] } })
-  /** @param {string} dir */
-  const removeDir = (dir) => update({ forgetDir: [dir] })
-  /**
-   * @param {string} name
-   * @param {ToolMode | null} mode
-   */
-  const setTool = (name, mode) => update({ setTool: { name, mode } })
-  /**
-   * @param {string} name
-   * @param {McpMode | null} mode
-   */
-  const setMcp = (name, mode) => update({ setMcp: { name, mode } })
+  const addHost = (list: "allow" | "deny", name: string) => update({ add: { list, hosts: [name] } })
+  const removeHost = (name: string) => update({ forget: [name] })
+  const addDir = (access: "read" | "write", dir: string) => update({ addDir: { access, dirs: [dir] } })
+  const removeDir = (dir: string) => update({ forgetDir: [dir] })
+  const setTool = (name: string, mode: ToolMode | null) => update({ setTool: { name, mode } })
+  const setMcp = (name: string, mode: McpMode | null) => update({ setMcp: { name, mode } })
 
-  /** @param {"read" | "write"} access */
-  async function pickDir(access) {
+  async function pickDir(access: "read" | "write"): Promise<void> {
     const dir = await Workspace.PickDirectoryAsync({ title: I18n.T(`dirs.${access}Title`) })
     if (dir) await addDir(access, dir)
   }
 
   // Approval dialog queue -------------------------------------------------------------------------
 
-  /** @type {PendingAsk[]} */
-  const askQueue = []
-  /** @type {Map<string, PendingAsk>} */
-  const asksById = new Map()
-  /** @type {string | null} */
-  let activeAskId = null
+  const askQueue: PendingAsk[] = []
+  const asksById = new Map<string, PendingAsk>()
+  let activeAskId: string | null = null
 
-  function showNextAsk() {
+  function pendingAskCount(): number {
+    let count = 0
+    for (const entry of askQueue) {
+      if (!entry.answered) count++
+    }
+    return count
+  }
+
+  function showNextAsk(): void {
     if (activeAskId && asksById.has(activeAskId)) return
     const next = askQueue.find((entry) => !entry.answered)
     if (!next) {
@@ -276,8 +282,7 @@ module.exports = plugin.defineWindow((ctx) => {
     Dialog.Open("ask", { id: next.ask.id })
   }
 
-  /** @param {string} id */
-  function closeAsk(id) {
+  function closeAsk(id: string): void {
     const entry = asksById.get(id)
     if (!entry) return
     entry.answered = true
@@ -294,18 +299,13 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  /**
-   * @param {PendingAsk} entry
-   * @param {Decision} decision
-   */
-  async function answerAsk(entry, decision) {
+  async function answerAsk(entry: PendingAsk, decision: Decision): Promise<void> {
     if (entry.answered) return
     entry.answered = true
     entry.busy = true
     askChanged.Fire()
     try {
-      /** @type {ServerRequestOptions} */
-      const opts = {}
+      const opts: ServerRequestOptions = {}
       if (entry.directory) opts.directory = entry.directory
       if (entry.serverId) opts.server = entry.serverId
       const result = await rpc("answer", { id: entry.ask.id, decision }, opts)
@@ -319,11 +319,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  /**
-   * @param {AskEvent} ask
-   * @returns {{ title: string, description: string, notify: string, subject: string }}
-   */
-  function askCopy(ask) {
+  function askCopy(ask: AskEvent): { title: string; description: string; notify: string; subject: string } {
     const project = basename(ask.root)
     if (ask.kind === "tool") {
       const tool = ask.command || ""
@@ -350,16 +346,10 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  /**
-   * @param {AskEvent} ask
-   * @param {string | undefined} directory
-   * @param {string | undefined} serverId
-   */
-  function enqueueAsk(ask, directory, serverId) {
+  function enqueueAsk(ask: AskEvent, directory?: string, serverId?: string): void {
     if (!ask || !ask.id || asksById.has(ask.id)) return
     const waitSeconds = Math.max(0, (ask.expires - System.Now()) / 1000)
-    /** @type {PendingAsk} */
-    const entry = {
+    const entry: PendingAsk = {
       ask,
       directory: directory || ask.root,
       serverId,
@@ -380,11 +370,11 @@ module.exports = plugin.defineWindow((ctx) => {
     showNextAsk()
   }
 
-  Server.OnEvent("rpc.corral.ask").Connect((event) => {
-    enqueueAsk(/** @type {AskEvent} */ (event.data), event.directory, event.serverId)
+  Server.OnEvent("rpc.corral.ask", { allServers: true }).Connect((event) => {
+    enqueueAsk(event.data as AskEvent, event.directory, event.server ?? event.serverId)
   })
 
-  Server.OnEvent("rpc.corral.settled").Connect((event) => {
+  Server.OnEvent("rpc.corral.settled", { allServers: true }).Connect((event) => {
     if (event.data && typeof event.data.id === "string") {
       closeAsk(event.data.id)
     }
@@ -398,6 +388,42 @@ module.exports = plugin.defineWindow((ctx) => {
     askQueue.length = 0
     activeAskId = null
   })
+
+  // Always-visible titlebar status item -----------------------------------------------------------
+
+  ctx.AddTitlebarItem({
+    id: "status",
+    alwaysInTitlebar: true,
+    show: () => {
+      const pending = pendingAskCount()
+      if (pending > 0) {
+        return {
+          label: `${pending}`,
+          title: I18n.T("titlebar.pending", { count: pending }),
+          icon: "shield",
+          pressed: Dialog.IsOpen("ask"),
+        }
+      }
+      return {
+        label: I18n.T("title"),
+        title: I18n.T("titlebar.open"),
+        icon: "shield",
+      }
+    },
+    run: () => {
+      if (pendingAskCount() > 0) {
+        if (activeAskId && asksById.has(activeAskId)) {
+          Dialog.Open("ask", { id: activeAskId })
+        } else {
+          showNextAsk()
+        }
+        return
+      }
+      Layout.OpenSettings("corral")
+    },
+  })
+
+  // Approval modal dialog -------------------------------------------------------------------------
 
   ctx.AddDialog({
     id: "ask",
@@ -462,26 +488,15 @@ module.exports = plugin.defineWindow((ctx) => {
 
   // Settings page ---------------------------------------------------------------------------------
 
-  /**
-   * @param {boolean | undefined} inConfig
-   * @param {boolean | undefined} inGlobal
-   * @param {boolean | undefined} inProject
-   * @returns {string | undefined}
-   */
-  function sourceTags(inConfig, inGlobal, inProject) {
-    /** @type {string[]} */
-    const tags = []
+  function sourceTags(inConfig?: boolean, inGlobal?: boolean, inProject?: boolean): string | undefined {
+    const tags: string[] = []
     if (inConfig) tags.push(I18n.T("host.fromConfig"))
     if (inGlobal) tags.push(I18n.T("host.fromGlobal"))
     if (inProject) tags.push(I18n.T("host.fromProject"))
     return tags.length ? tags.join(" · ") : undefined
   }
 
-  /**
-   * @param {"allow" | "deny"} kind
-   * @returns {UiNode}
-   */
-  function renderHostList(kind) {
+  function renderHostList(kind: "allow" | "deny"): UiNode {
     const current = policy
     const names = (current && current.merged[kind]) || []
     const editor = kind === "allow" ? allowHostEditor : denyHostEditor
@@ -493,16 +508,14 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     }
 
-    /** @param {string} name */
-    const removable = (name) => {
+    const removable = (name: string) => {
       if (!current) return false
       return isProject()
         ? Boolean(current.projectOverrides && current.projectOverrides[kind] && current.projectOverrides[kind].includes(name))
         : Boolean(current.overrides && current.overrides[kind] && current.overrides[kind].includes(name))
     }
 
-    /** @type {UiNode[]} */
-    const rows = [
+    const rows: UiNode[] = [
       ui.settingsRow(
         {
           id: `corral.${kind}.add`,
@@ -554,11 +567,7 @@ module.exports = plugin.defineWindow((ctx) => {
     return ui.settingsList({ title: I18n.T(`${kind}.title`) }, rows)
   }
 
-  /**
-   * @param {"read" | "write"} access
-   * @returns {UiNode}
-   */
-  function renderDirList(access) {
+  function renderDirList(access: "read" | "write"): UiNode {
     const current = policy
     const key = access === "read" ? "readDirs" : "writeDirs"
     const dirs = (current && current.merged[key]) || []
@@ -571,16 +580,14 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     }
 
-    /** @param {string} dir */
-    const removable = (dir) => {
+    const removable = (dir: string) => {
       if (!current) return false
       return isProject()
         ? Boolean(current.projectOverrides && current.projectOverrides[key] && current.projectOverrides[key].includes(dir))
         : Boolean(current.overrides && current.overrides[key] && current.overrides[key].includes(dir))
     }
 
-    /** @type {UiNode[]} */
-    const rows = [
+    const rows: UiNode[] = [
       ui.settingsRow(
         {
           id: access === "read" ? "corral.filesystem" : `corral.dirs.${access}.add`,
@@ -637,14 +644,11 @@ module.exports = plugin.defineWindow((ctx) => {
     return ui.settingsList({ title: I18n.T(`dirs.${access}Title`) }, rows)
   }
 
-  /** @returns {UiNode} */
-  function renderBuiltinToolsView() {
+  function renderBuiltinToolsView(): UiNode {
     const current = policy
-    const defaults = /** @type {Record<string, ToolMode>} */ ({ execute: "ask", websearch: "allow" })
-    /** @type {UiNode[]} */
-    const rows = BUILTIN_TOOLS.map((name) => {
-      const key = /** @type {"execute" | "websearch"} */ (name)
-      const globalMode = (current && (current.overrides[key] || current.config[key])) || defaults[name]
+    const defaults: Record<(typeof BUILTIN_TOOLS)[number], ToolMode> = { execute: "ask", websearch: "allow" }
+    const rows: UiNode[] = BUILTIN_TOOLS.map((key) => {
+      const globalMode = (current && (current.overrides[key] || current.config[key])) || defaults[key]
       const value = !current
         ? INHERIT_VALUE
         : isProject()
@@ -652,18 +656,18 @@ module.exports = plugin.defineWindow((ctx) => {
           : current.overrides[key] || current.config[key] || DEFAULT_VALUE
       return ui.settingsRow(
         {
-          key: `builtin:${name}`,
-          id: `corral.builtin.${name}`,
-          title: I18n.T(`builtin.${name}.title`),
-          description: I18n.T(`builtin.${name}.description`),
+          key: `builtin:${key}`,
+          id: `corral.builtin.${key}`,
+          title: I18n.T(`builtin.${key}.title`),
+          description: I18n.T(`builtin.${key}.description`),
         },
         ui.select({
-          key: `select:builtin:${name}`,
-          label: I18n.T(`builtin.${name}.title`),
+          key: `select:builtin:${key}`,
+          label: I18n.T(`builtin.${key}.title`),
           options: [
             isProject()
               ? { value: INHERIT_VALUE, label: I18n.T("scope.inherit", { value: I18n.T(`tools.mode.${globalMode}`) }) }
-              : { value: DEFAULT_VALUE, label: I18n.T("builtin.default", { value: I18n.T(`tools.mode.${defaults[name]}`) }) },
+              : { value: DEFAULT_VALUE, label: I18n.T("builtin.default", { value: I18n.T(`tools.mode.${defaults[key]}`) }) },
             ...TOOL_MODES.map((m) => ({ value: m, label: I18n.T(`tools.mode.${m}`) })),
           ],
           value,
@@ -678,26 +682,21 @@ module.exports = plugin.defineWindow((ctx) => {
     return ui.settingsList({ title: I18n.T("builtin.title") }, rows)
   }
 
-  /** @returns {UiNode} */
-  function renderMcpView() {
+  function renderMcpView(): UiNode {
     const current = policy
-    /** @type {Map<string, { type?: string, url?: string }>} */
-    const known = new Map()
+    const known = new Map<string, { type?: string; url?: string }>()
     for (const server of (current && current.mcpServers) || []) known.set(server.name, server)
-    /** @type {Set<string>} */
-    const names = new Set(known.keys())
+    const names = new Set<string>(known.keys())
     if (current) {
       for (const source of [current.config.mcp, current.overrides.mcp, current.projectOverrides && current.projectOverrides.mcp]) {
         for (const k of Object.keys(source || {})) names.add(k)
       }
     }
 
-    /** @param {string} name */
-    const globalModeOf = (name) =>
+    const globalModeOf = (name: string): McpMode =>
       (current && ((current.overrides.mcp && current.overrides.mcp[name]) || (current.config.mcp && current.config.mcp[name]))) || "sandbox"
 
-    /** @param {string} name */
-    const valueOf = (name) => {
+    const valueOf = (name: string): string => {
       if (!current) return DEFAULT_VALUE
       if (isProject()) return (current.projectOverrides && current.projectOverrides.mcp && current.projectOverrides.mcp[name]) || INHERIT_VALUE
       return (current.overrides.mcp && current.overrides.mcp[name]) || (current.config.mcp && current.config.mcp[name]) || DEFAULT_VALUE
@@ -709,8 +708,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (await setMcp(name, customMcpMode)) customMcpEditor.SetText("")
     }
 
-    /** @type {UiNode[]} */
-    const rows = [
+    const rows: UiNode[] = [
       ui.settingsRow(
         {
           id: "corral.mcp",
@@ -733,7 +731,7 @@ module.exports = plugin.defineWindow((ctx) => {
             value: customMcpMode,
             onChange: (event) => {
               if (event.value) {
-                customMcpMode = /** @type {McpMode} */ (event.value)
+                customMcpMode = event.value as McpMode
                 changed.Fire()
               }
             },
@@ -748,8 +746,7 @@ module.exports = plugin.defineWindow((ctx) => {
     } else {
       for (const name of [...names].sort()) {
         const server = known.get(name)
-        /** @type {string[]} */
-        const parts = []
+        const parts: string[] = []
         if (server) parts.push(server.type === "remote" && server.url ? `${I18n.T("mcp.remote")} ${server.url}` : I18n.T(`mcp.${server.type}`))
         else parts.push(I18n.T("mcp.notSeen"))
         const tags = sourceTags(
@@ -773,7 +770,7 @@ module.exports = plugin.defineWindow((ctx) => {
               value: valueOf(name),
               onChange: (event) => {
                 if (!event.value) return
-                const mode = event.value === INHERIT_VALUE || event.value === DEFAULT_VALUE ? null : /** @type {McpMode} */ (event.value)
+                const mode = event.value === INHERIT_VALUE || event.value === DEFAULT_VALUE ? null : (event.value as McpMode)
                 void setMcp(name, mode)
               },
             }),
@@ -785,14 +782,12 @@ module.exports = plugin.defineWindow((ctx) => {
     return ui.settingsList({ title: I18n.T("mcp.title") }, rows)
   }
 
-  /** @returns {UiNode} */
-  function renderToolsView() {
+  function renderToolsView(): UiNode {
     const current = policy
     const presets = (current && current.toolPresets) || []
     const presetMap = new Map(presets.map((p) => [p.name, p]))
 
-    /** @type {Set<string>} */
-    const nameSet = new Set()
+    const nameSet = new Set<string>()
     if (current) {
       for (const k of Object.keys(current.config.tools || {})) nameSet.add(k)
       for (const k of Object.keys(current.overrides.tools || {})) nameSet.add(k)
@@ -801,20 +796,16 @@ module.exports = plugin.defineWindow((ctx) => {
     const configuredNames = [...nameSet].sort()
     const availablePresets = presets.filter((preset) => !nameSet.has(preset.name))
 
-    /** @param {string} name */
-    const globalModeOf = (name) =>
-      (current && current.overrides.tools && current.overrides.tools[name]) ||
-      (current && current.config.tools && current.config.tools[name])
+    const globalModeOf = (name: string): ToolMode | undefined =>
+      current?.overrides.tools?.[name] || current?.config.tools?.[name]
 
-    /** @param {string} name */
-    const valueOf = (name) => {
+    const valueOf = (name: string): string => {
       if (!current) return DEFAULT_VALUE
       if (isProject()) return (current.projectOverrides && current.projectOverrides.tools && current.projectOverrides.tools[name]) || INHERIT_VALUE
       return (current.overrides.tools && current.overrides.tools[name]) || (current.config.tools && current.config.tools[name]) || DEFAULT_VALUE
     }
 
-    /** @param {string} name */
-    const optionsOf = (name) => {
+    const optionsOf = (name: string): UiSelectOption[] => {
       const globalMode = globalModeOf(name)
       const inheritedLabel = globalMode ? I18n.T(`tools.mode.${globalMode}`) : I18n.T("tools.mode.default")
       return [
@@ -833,8 +824,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     }
 
-    /** @type {UiNode[]} */
-    const rows = [
+    const rows: UiNode[] = [
       ui.settingsRow(
         {
           id: "corral.tools",
@@ -857,7 +847,7 @@ module.exports = plugin.defineWindow((ctx) => {
             value: customToolMode,
             onChange: (event) => {
               if (event.value) {
-                customToolMode = /** @type {ToolMode} */ (event.value)
+                customToolMode = event.value as ToolMode
                 changed.Fire()
               }
             },
@@ -896,8 +886,7 @@ module.exports = plugin.defineWindow((ctx) => {
     } else {
       for (const name of configuredNames) {
         const preset = presetMap.get(name)
-        /** @type {string[]} */
-        const parts = []
+        const parts: string[] = []
         if (preset) parts.push(preset.description)
         const tags = sourceTags(
           Boolean(current && current.config.tools && current.config.tools[name]),
@@ -921,7 +910,7 @@ module.exports = plugin.defineWindow((ctx) => {
               value: valueOf(name),
               onChange: (event) => {
                 if (!event.value) return
-                const mode = event.value === INHERIT_VALUE || event.value === DEFAULT_VALUE ? null : /** @type {ToolMode} */ (event.value)
+                const mode = event.value === INHERIT_VALUE || event.value === DEFAULT_VALUE ? null : (event.value as ToolMode)
                 void setTool(name, mode)
               },
             }),
@@ -933,99 +922,185 @@ module.exports = plugin.defineWindow((ctx) => {
     return ui.settingsList({ title: I18n.T("tools.title") }, rows)
   }
 
-  /** @returns {UiNode} */
-  function renderLogsView() {
-    const filtered = log.filter((entry) => {
-      const kind = entry.kind || "network"
-      return logFilter === "all" || kind === logFilter
-    })
-
-    /** @type {UiNode[]} */
-    const rows = [
-      ui.settingsRow(
-        {
-          id: "corral.logs",
-          title: I18n.T("log.filterTitle"),
-          description: I18n.T("log.filterDescription"),
-        },
-        ui.select({
-          key: "select:logs:filter",
-          label: I18n.T("log.filterTitle"),
-          options: [
-            { value: "all", label: I18n.T("log.filterAll") },
-            { value: "network", label: I18n.T("log.filterNetwork") },
-            { value: "command", label: I18n.T("log.filterCommand") },
-            { value: "tool", label: I18n.T("log.filterTool") },
-          ],
-          value: logFilter,
-          onChange: (event) => {
-            if (event.value) {
-              logFilter = /** @type {"all" | "network" | "command" | "tool"} */ (event.value)
-              changed.Fire()
-            }
-          },
-        }),
-      ),
-    ]
-
-    if (filtered.length === 0) {
-      rows.push(ui.settingsRow({ id: "corral.logs.none", title: I18n.T("log.none") }))
-    } else {
-      filtered.forEach((entry, index) => {
-        const isCmd = entry.kind === "command"
-        const isTool = entry.kind === "tool"
-        const title = isCmd || isTool ? formatCommand(entry.command, entry.args) : `${entry.host}:${entry.port}`
-        const ms = Date.parse(entry.time)
-        const when = Number.isFinite(ms) ? I18n.Date(ms, "dateTime") : entry.time
-        const description = `${when} · ${entry.decision} · ${basename(entry.root)}`
-
-        /** @type {UiNode | undefined} */
-        let control = undefined
-        if (isTool) {
-          const tool = entry.command === "execute" || entry.command === "websearch" ? entry.command : undefined
-          if (tool) {
-            control = ui.row({ gap: 8 }, [
-              ui.button({ text: I18n.T("log.allow"), size: "small", onPress: () => update({ [tool]: "allow" }) }),
-              ui.button({ text: I18n.T("log.deny"), size: "small", onPress: () => update({ [tool]: "deny" }) }),
-            ])
-          }
-        } else if (!isCmd && entry.host && isConcreteHost(entry.host)) {
-          const targetHost = entry.host
-          control = ui.row({ gap: 8 }, [
-            ui.button({ text: I18n.T("log.allow"), size: "small", onPress: () => addHost("allow", targetHost) }),
-            ui.button({ text: I18n.T("log.deny"), size: "small", onPress: () => addHost("deny", targetHost) }),
-          ])
-        } else if (isCmd && entry.command) {
-          const targetCmd = entry.command
-          control = ui.row({ gap: 8 }, [
-            ui.button({ text: I18n.T("log.allow"), size: "small", onPress: () => setTool(targetCmd, "allow") }),
-            ui.button({ text: I18n.T("log.deny"), size: "small", onPress: () => setTool(targetCmd, "deny") }),
-          ])
-        }
-
-        rows.push(
-          ui.settingsRow(
-            {
-              key: `log:${index}:${entry.time}:${title}`,
-              id: `corral.log.${index}`,
-              title,
-              description,
-            },
-            control,
-          ),
-        )
-      })
+  function renderLogActions(entry: LogEntry): UiNode | undefined {
+    const isCmd = entry.kind === "command"
+    const isTool = entry.kind === "tool"
+    if (isTool) {
+      const tool = entry.command === "execute" || entry.command === "websearch" ? entry.command : undefined
+      if (tool) {
+        return ui.row({ gap: 8 }, [
+          ui.button({ text: I18n.T("log.allow"), size: "small", onPress: () => update({ [tool]: "allow" }) }),
+          ui.button({ text: I18n.T("log.deny"), size: "small", onPress: () => update({ [tool]: "deny" }) }),
+        ])
+      }
+      return undefined
     }
-
-    return ui.settingsList({ title: I18n.T("log.title") }, rows)
+    if (!isCmd && entry.host && isConcreteHost(entry.host)) {
+      const targetHost = entry.host
+      return ui.row({ gap: 8 }, [
+        ui.button({ text: I18n.T("log.allow"), size: "small", onPress: () => addHost("allow", targetHost) }),
+        ui.button({ text: I18n.T("log.deny"), size: "small", onPress: () => addHost("deny", targetHost) }),
+      ])
+    }
+    if (isCmd && entry.command) {
+      const targetCmd = entry.command
+      return ui.row({ gap: 8 }, [
+        ui.button({ text: I18n.T("log.allow"), size: "small", onPress: () => setTool(targetCmd, "allow") }),
+        ui.button({ text: I18n.T("log.deny"), size: "small", onPress: () => setTool(targetCmd, "deny") }),
+      ])
+    }
+    return undefined
   }
 
-  /** @type {Array<{ id: TabId, label: string }>} */
-  const tabIds = [
-    { id: "network", label: "tab.network" },
-    { id: "filesystem", label: "tab.filesystem" },
-    { id: "tools", label: "tab.tools" },
-    { id: "logs", label: "tab.logs" },
+  function renderLogsView(): UiNode {
+    interface LogRow {
+      id: string
+      entry: LogEntry
+      ms: number
+      time: string
+      kind: string
+      target: string
+      decision: string
+      project: string
+    }
+
+    const mapped: LogRow[] = log
+      .filter((entry) => {
+        const kind = entry.kind || "network"
+        return logFilter === "all" || kind === logFilter
+      })
+      .map((entry, index) => {
+        const kind = entry.kind || "network"
+        const target = kind === "command" || kind === "tool" ? formatCommand(entry.command, entry.args) : `${entry.host}:${entry.port}`
+        const ms = Date.parse(entry.time)
+        const time = Number.isFinite(ms) ? I18n.Date(ms, "dateTime") : entry.time
+        return {
+          id: `${index}:${entry.time}:${target}`,
+          entry,
+          ms: Number.isFinite(ms) ? ms : 0,
+          time,
+          kind: I18n.T(`log.kind.${kind}`),
+          target,
+          decision: entry.decision,
+          project: basename(entry.root),
+        }
+      })
+
+    const dir = logSortDir === "asc" ? 1 : -1
+    mapped.sort((a, b) => {
+      if (logSortKey === "time") return (a.ms - b.ms) * dir
+      return a[logSortKey].localeCompare(b[logSortKey]) * dir
+    })
+
+    const activeRow = selectedLogKey ? mapped.find((row) => row.id === selectedLogKey) : undefined
+
+    const sections: UiNode[] = [
+      ui.settingsList({ title: I18n.T("log.title") }, [
+        ui.settingsRow(
+          {
+            id: "corral.logs",
+            title: I18n.T("log.filterTitle"),
+            description: I18n.T("log.filterDescription"),
+          },
+          ui.select({
+            key: "select:logs:filter",
+            label: I18n.T("log.filterTitle"),
+            options: [
+              { value: "all", label: I18n.T("log.filterAll") },
+              { value: "network", label: I18n.T("log.filterNetwork") },
+              { value: "command", label: I18n.T("log.filterCommand") },
+              { value: "tool", label: I18n.T("log.filterTool") },
+            ],
+            value: logFilter,
+            onChange: (event) => {
+              if (event.value) {
+                logFilter = event.value as LogFilter
+                selectedLogKey = undefined
+                changed.Fire()
+              }
+            },
+          }),
+        ),
+        ...(activeRow
+          ? [
+              ui.settingsRow(
+                {
+                  id: "corral.logs.selected",
+                  title: activeRow.target,
+                  description: `${activeRow.time} · ${activeRow.project}`,
+                },
+                ui.row({ gap: 8, align: "center" }, [
+                  ui.badge({ text: activeRow.decision, variant: decisionBadgeVariant(activeRow.decision) }),
+                  renderLogActions(activeRow.entry),
+                ]),
+              ),
+            ]
+          : []),
+      ]),
+    ]
+
+    if (mapped.length === 0) {
+      sections.push(ui.settingsList({}, [ui.settingsRow({ id: "corral.logs.none", title: I18n.T("log.none") })]))
+    } else {
+      sections.push(
+        ui.table({
+          key: "table:logs",
+          w: "full",
+          columns: [
+            { key: "time", title: I18n.T("log.col.time"), width: 150, sortable: true },
+            { key: "kind", title: I18n.T("log.col.kind"), width: 88, sortable: true },
+            { key: "target", title: I18n.T("log.col.target"), width: "full", minW: 160, mono: true, sortable: true },
+            { key: "decision", title: I18n.T("log.col.decision"), width: 120, sortable: true },
+            { key: "project", title: I18n.T("log.col.project"), width: 120, sortable: true },
+          ],
+          rows: mapped.map((row) => ({
+            id: row.id,
+            time: row.time,
+            kind: row.kind,
+            target: row.target,
+            decision: row.decision,
+            project: row.project,
+          })),
+          rowKey: "id",
+          sortKey: logSortKey,
+          sortDir: logSortDir,
+          selectedKey: selectedLogKey,
+          stickyHeader: true,
+          striped: true,
+          compact: true,
+          onSort: (event) => {
+            if (!event.key) return
+            const nextKey = event.key as LogSortKey
+            const nextDir: SortDir =
+              event.dir === "asc" || event.dir === "desc"
+                ? event.dir
+                : logSortKey === nextKey && logSortDir === "desc"
+                  ? "asc"
+                  : "desc"
+            logSortKey = nextKey
+            logSortDir = nextDir
+            changed.Fire()
+          },
+          onRowPress: (event) => {
+            if (!event.key) return
+            selectedLogKey = selectedLogKey === event.key ? undefined : event.key
+            changed.Fire()
+          },
+        }),
+      )
+      if (!activeRow) {
+        sections.push(ui.text(I18n.T("log.rowHint"), { size: 12, color: "text-weak" }))
+      }
+    }
+
+    return ui.col({ w: "full", gap: 12 }, sections)
+  }
+
+  const tabItems: Array<{ id: TabId; label: string; icon: IconName }> = [
+    { id: "network", label: "tab.network", icon: "globe" },
+    { id: "filesystem", label: "tab.filesystem", icon: "folder" },
+    { id: "tools", label: "tab.tools", icon: "terminal" },
+    { id: "logs", label: "tab.logs", icon: "bullet-list" },
   ]
 
   ctx.AddSettingsPage({
@@ -1071,6 +1146,10 @@ module.exports = plugin.defineWindow((ctx) => {
         changed.Version(),
         tab,
         selected,
+        logSortKey,
+        logSortDir,
+        selectedLogKey || "",
+        effectivePathsOpen ? "1" : "0",
         I18n.Locale().id,
         allowHostEditor.Version(),
         denyHostEditor.Version(),
@@ -1081,23 +1160,25 @@ module.exports = plugin.defineWindow((ctx) => {
       ].join(":")
 
       return view.Memo("settings", memoVersion, () => {
-        /** @type {UiNode[]} */
-        const sections = [
-          ui.row(
-            { gap: 8, wrap: true },
-            tabIds.map((item) =>
-              ui.button({
-                key: `tab:${item.id}`,
-                text: I18n.T(item.label),
-                size: "small",
-                variant: tab === item.id ? "contrast" : "ghost-muted",
-                onPress: () => {
-                  tab = item.id
-                  changed.Fire()
-                },
-              }),
-            ),
-          ),
+        const sections: UiNode[] = [
+          ui.tabs({
+            key: "corral:tabs",
+            value: tab,
+            variant: "pill",
+            size: "small",
+            items: tabItems.map((item) => ({
+              id: item.id,
+              label: I18n.T(item.label),
+              icon: item.icon,
+              badge: item.id === "logs" && log.length > 0 ? String(log.length) : undefined,
+            })),
+            onChange: (event) => {
+              if (event.value) {
+                tab = event.value as TabId
+                changed.Fire()
+              }
+            },
+          }),
         ]
 
         if (error) {
@@ -1249,19 +1330,39 @@ module.exports = plugin.defineWindow((ctx) => {
             sections.push(renderDirList("write"))
             const paths = current.sandboxPaths || []
             sections.push(
-              ui.settingsList(
-                { title: I18n.T("dirs.effectiveTitle") },
-                paths.map((entry, idx) =>
-                  ui.settingsRow(
-                    {
-                      key: `path:${idx}:${entry.path}`,
-                      id: `corral.path.${idx}`,
-                      title: entry.path,
-                      description: entry.reason,
-                    },
-                    ui.badge({ text: I18n.T(`dirs.access.${entry.access}`) }),
+              ui.collapsible(
+                {
+                  key: "corral:effective-paths",
+                  title: I18n.T("dirs.effectiveTitle"),
+                  icon: "shield",
+                  badge: String(paths.length),
+                  open: effectivePathsOpen,
+                  onToggle: (event) => {
+                    if (typeof event.open === "boolean") {
+                      effectivePathsOpen = event.open
+                      changed.Fire()
+                    }
+                  },
+                },
+                [
+                  ui.settingsList(
+                    {},
+                    paths.map((entry, idx) =>
+                      ui.settingsRow(
+                        {
+                          key: `path:${idx}:${entry.path}`,
+                          id: `corral.path.${idx}`,
+                          title: entry.path,
+                          description: entry.reason,
+                        },
+                        ui.badge({
+                          text: I18n.T(`dirs.access.${entry.access}`),
+                          ...accessBadgeProps(entry.access),
+                        }),
+                      ),
+                    ),
                   ),
-                ),
+                ],
               ),
             )
           } else if (tab === "tools") {

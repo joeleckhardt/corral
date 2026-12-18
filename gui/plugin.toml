@@ -2,10 +2,11 @@
 id = "corral"
 name = "Corral"
 version = "0.1.0"
-contract = "1.20"
+contract = "1.22"
+entry = "init.ts"
 description = "Sandbox policy for commands and file tools the agent runs."
 os = ["macos"]
-capabilities = ["server-write"]
+capabilities = ["server-rpc"]
 
 [[settings_search]]
 id = "corral.scope"

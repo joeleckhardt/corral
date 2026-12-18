@@ -20,7 +20,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@opencode/plugin": "2.6.0"
+    "@opencode/plugin": "2.6.4"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
