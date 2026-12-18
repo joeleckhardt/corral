@@ -4,15 +4,25 @@ import { Plugin } from "@opencode/plugin"
 import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { parsePatch, PatchError } from "./patch.ts"
 import { createAsks, createHandlers } from "./desktop.ts"
-import { startApprovalServer, type ApprovalServer } from "./network.ts"
+import { appendLog, loadPolicy, mcpMode, refusedBy, startApprovalServer, type ApprovalServer } from "./network.ts"
 import rpcDefinition from "./rpc.ts"
 import { HelperClient, HelperError } from "./helper-client.ts"
+import type { McpServerInfo } from "./rpc.ts"
 import type { EditResult, GlobResult, GrepResult, PlanResult, ReadResult } from "./types.ts"
 import { CorralError, displayPath, isSecretEnvName, packageRoot, type SandboxOptions } from "./sandbox.ts"
 import { runSandboxedWebfetch } from "./webfetch.ts"
 import { configDir, stateDir } from "./xdg.ts"
 
 const corralShell = path.join(packageRoot, "bin/corral-shell")
+const corralBin = path.join(packageRoot, "bin/corral")
+
+const PREVIEW_CHARS = 200
+
+/** One line of at most PREVIEW_CHARS, for the approval dialog and the log. */
+const preview = (text: string) => {
+  const line = text.replace(/\s+/g, " ").trim()
+  return line.length > PREVIEW_CHARS ? line.slice(0, PREVIEW_CHARS - 1) + "…" : line
+}
 
 function stringList(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined
@@ -51,7 +61,12 @@ export default Plugin.define({
       await stop()
       throw error
     }
-    registration = await ctx.rpc.register(rpcDefinition, createHandlers(asks, root)).catch(fail)
+    // Servers seen in OpenCode's config by the last MCP transform, for the Desktop settings page.
+    let mcpServers: McpServerInfo[] = []
+    const reloadMcp = () => {
+      ctx.mcp?.reload?.().catch((error: unknown) => console.error(`corral: could not reload MCP servers: ${(error as Error).message}`))
+    }
+    registration = await ctx.rpc.register(rpcDefinition, createHandlers(asks, root, { servers: () => mcpServers, changed: reloadMcp })).catch(fail)
     // The wrapper takes policy paths and the socket from here, never from the session-influenced environment.
     const dirs = { CORRAL_CONFIG_DIR: configDir(), CORRAL_STATE_DIR: stateDir() }
 
@@ -98,6 +113,96 @@ export default Plugin.define({
       if (approval) event.env.CORRAL_APPROVAL_SOCKET = approval.socket
       else delete event.env.CORRAL_APPROVAL_SOCKET
       event.shell = corralShell
+    }).catch(fail)
+
+    // Local MCP servers start through `corral mcp-wrap`, which re-reads the policy on every start. The wrapper's
+    // environment names the server and which of its configured variables may keep a secret-looking name.
+    const mcpTransform = await ctx.mcp?.transform((editor) => {
+      const seen: McpServerInfo[] = []
+      for (const [name, config] of editor.list()) {
+        const info: McpServerInfo = config.type === "remote" ? { name, type: "remote", url: config.url } : { name, type: "local" }
+        seen.push(info)
+        let policy
+        try {
+          policy = loadPolicy(root)
+        } catch (error) {
+          console.error(`corral: MCP server "${name}" disabled: ${(error as Error).message}`)
+          editor.update(name, (server) => void (server.disabled = true))
+          continue
+        }
+        const mode = mcpMode(policy, name)
+        if (mode === "deny") {
+          editor.update(name, (server) => void (server.disabled = true))
+          continue
+        }
+        if (config.type === "remote") {
+          if (mode === "host") continue
+          let host = ""
+          try {
+            host = new URL(config.url).hostname
+          } catch {}
+          const refused = host ? refusedBy(policy, host) : "invalid"
+          if (!refused) continue
+          console.error(`corral: remote MCP server "${name}" disabled: ${host || config.url} is refused by the network policy (${refused})`)
+          try {
+            appendLog({ kind: "tool", root, command: `mcp:${name}`, args: [host || config.url], decision: "deny", mode: refused })
+          } catch {}
+          editor.update(name, (server) => void (server.disabled = true))
+          continue
+        }
+        if (mode === "host") continue
+        editor.update(name, (server) => {
+          if (server.type !== "local" || server.command[0] === corralBin) return
+          const env = Object.fromEntries(
+            Object.entries(server.environment ?? {}).filter(([key]) => !key.startsWith("CORRAL_") && !key.startsWith("NONO_")),
+          )
+          env.CORRAL_MCP_NAME = name
+          env.CORRAL_MCP_KEEP_ENV = Object.keys(env).filter((key) => !key.startsWith("CORRAL_")).join(",")
+          env.CORRAL_ROOT = root
+          env.CORRAL_MCP_CWD = path.resolve(root, server.cwd ?? ".")
+          Object.assign(env, dirs)
+          if (options.allowedRoots) env.CORRAL_ALLOWED_ROOTS = options.allowedRoots.join(path.delimiter)
+          if (options.nonoBin) env.CORRAL_NONO_BIN = options.nonoBin
+          if (approval) env.CORRAL_APPROVAL_SOCKET = approval.socket
+          server.environment = env
+          server.command = [corralBin, "mcp-wrap", "--", ...server.command]
+        })
+      }
+      mcpServers = seen
+    })?.catch(fail)
+
+    // Allowed for the rest of an OpenCode session by "Allow for this command".
+    const sessionAllowedTools = new Set<string>()
+    const toolHook = await ctx.tool.hook("execute.before", async (event) => {
+      if (event.tool !== "execute" && event.tool !== "websearch") return
+      const tool = event.tool
+      const input = (typeof event.input === "object" && event.input !== null ? event.input : {}) as Record<string, unknown>
+      const text = tool === "execute" ? input.code : input.query
+      const summary = typeof text === "string" ? preview(text) : ""
+      const args = summary ? [summary] : []
+      const key = `${event.sessionID}:${tool}`
+      const log = (decision: string, mode: string) => {
+        try {
+          appendLog({ kind: "tool", root, command: tool, args, decision, mode })
+        } catch {}
+      }
+      let mode
+      try {
+        mode = loadPolicy(root)[tool]
+      } catch (error) {
+        throw new ToolError({ message: `Sandbox policy for "${tool}" is unreadable: ${(error as Error).message}` })
+      }
+      if (mode === "deny") {
+        log("deny", "deny")
+        throw new ToolError({ message: `Sandbox policy denies "${tool}" (change via \`corral net ${tool} allow|ask\` or Settings → Corral)` })
+      }
+      if (mode === "allow") return log("allow", "allow")
+      if (sessionAllowedTools.has(key)) return log("allow_session", "ask")
+      const answer = await asks.ask({ kind: "tool", root, command: tool, args })
+      const allowed = answer === "allow_once" || answer === "allow_session"
+      if (answer === "allow_session") sessionAllowedTools.add(key)
+      log(allowed ? answer : "deny", "ask")
+      if (!allowed) throw new ToolError({ message: `Sandbox policy denied "${tool}"` })
     }).catch(fail)
 
     const editFiles = (plan: PlanResult) =>
@@ -389,6 +494,8 @@ export default Plugin.define({
       try {
         await shellHook.dispose()
         await transform.dispose()
+        await mcpTransform?.dispose()
+        await toolHook.dispose()
         await helper.dispose()
       } finally {
         await stop()

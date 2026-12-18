@@ -171,6 +171,9 @@ describe("opencode serve + corral", () => {
       readDirs: [],
       writeDirs: [],
       tools: {},
+      mcp: {},
+      execute: "ask",
+      websearch: "allow",
     })
   })
 

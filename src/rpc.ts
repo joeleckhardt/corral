@@ -5,6 +5,7 @@ export type Decision = (typeof DECISIONS)[number]
 export type PolicyScope = "global" | "project"
 
 export type ToolMode = "allow" | "ask" | "deny"
+export type McpMode = "sandbox" | "host" | "deny"
 
 export interface PolicyFields {
   preset?: string
@@ -15,6 +16,9 @@ export interface PolicyFields {
   readDirs?: string[]
   writeDirs?: string[]
   tools?: Record<string, ToolMode>
+  mcp?: Record<string, McpMode>
+  execute?: ToolMode
+  websearch?: ToolMode
 }
 
 export interface PolicyUpdate {
@@ -23,11 +27,21 @@ export interface PolicyUpdate {
   preset?: string | null
   unknown?: "allow" | "ask" | "deny" | null
   localhost?: boolean | null
+  execute?: ToolMode | null
+  websearch?: ToolMode | null
   add?: { list: "allow" | "deny"; hosts: string[] }
   forget?: string[]
   addDir?: { access: "read" | "write"; dirs: string[] }
   forgetDir?: string[]
   setTool?: { name: string; mode: ToolMode | null }
+  setMcp?: { name: string; mode: McpMode | null }
+}
+
+/** An MCP server OpenCode's config declared, as last seen by the plugin. */
+export interface McpServerInfo {
+  name: string
+  type: "local" | "remote"
+  url?: string
 }
 
 export interface ToolPresetInfo {
@@ -53,10 +67,11 @@ export interface PolicyResult {
   merged: Required<PolicyFields>
   toolPresets?: ToolPresetInfo[]
   sandboxPaths?: SandboxPathEntry[]
+  mcpServers?: McpServerInfo[]
 }
 
 export interface LogEntry {
-  kind?: "network" | "command"
+  kind?: "network" | "command" | "tool"
   time: string
   decision: string
   host?: string
@@ -69,7 +84,7 @@ export interface LogEntry {
 
 export interface AskEvent {
   id: string
-  kind?: "network" | "command"
+  kind?: "network" | "command" | "tool"
   root: string
   host?: string
   port?: number

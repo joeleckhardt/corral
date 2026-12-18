@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import plugin from "../src/index.ts"
+import { addEntries, readLog, setMcpOverride, setOverride } from "../src/network.ts"
 import { configDir, stateDir } from "../src/xdg.ts"
 import { projectsTemp, repo, seedProject, tempProject } from "./util.ts"
 
@@ -22,7 +23,11 @@ let shellHook: (event: any) => void
 let rejectPermission: Error | undefined
 let socket: string
 let cleanup: (() => Promise<void> | void) | void
-const rpc = { registered: [] as any[], disposed: 0 }
+const rpc = { registered: [] as any[], disposed: 0, events: [] as { name: string; data: any }[] }
+let mcpTransform: (editor: any) => void
+let mcpReloads = 0
+let toolHook: (event: any) => Promise<void>
+const mcpHooksDisposed = { transform: 0, tool: 0 }
 
 const ctx: any = {
   location: { directory: root },
@@ -31,11 +36,16 @@ const ctx: any = {
   tool: {
     transform: async (callback: any) => (callback({ update: (id: string, fn: any) => tools[id] && fn(tools[id]) }), { dispose: async () => {} }),
     list: async () => Object.keys(tools).map((id) => ({ id })),
+    hook: async (_name: string, callback: any) => ((toolHook = callback), { dispose: async () => void mcpHooksDisposed.tool++ }),
+  },
+  mcp: {
+    transform: async (callback: any) => ((mcpTransform = callback), { dispose: async () => void mcpHooksDisposed.transform++ }),
+    reload: async () => void mcpReloads++,
   },
   rpc: {
     register: async (definition: any, handlers: any) => {
       rpc.registered.push({ definition, handlers })
-      return { events: { emit: async () => {} }, dispose: async () => void rpc.disposed++ }
+      return { events: { emit: async (name: string, data: any) => void rpc.events.push({ name, data }) }, dispose: async () => void rpc.disposed++ }
     },
   },
   permission: {
@@ -54,8 +64,10 @@ beforeAll(async () => {
 
 afterAll(async () => {
   const disposed = rpc.disposed
+  const hooks = { ...mcpHooksDisposed }
   await cleanup?.()
   expect(rpc.disposed).toBe(disposed + 1)
+  expect(mcpHooksDisposed).toEqual({ transform: hooks.transform + 1, tool: hooks.tool + 1 })
   expect(fs.existsSync(socket)).toBe(false)
   fs.rmSync(root, { recursive: true, force: true })
   fs.rmSync(xdg, { recursive: true, force: true })
@@ -436,6 +448,245 @@ describe("webfetch", () => {
 
   test("rejects non-http URLs as tool errors", async () => {
     await expect(tools.webfetch!.execute({ url: "file:///etc/hosts" }, context)).rejects.toMatchObject({ _tag: "Tool.Error" })
+  })
+})
+
+describe("mcp transform", () => {
+  type Config = Record<string, any>
+  const transform = (servers: Record<string, Config>) => {
+    const configs = structuredClone(servers)
+    mcpTransform({
+      list: () => Object.entries(configs),
+      update: (name: string, fn: (config: Config) => void) => configs[name] && fn(configs[name]),
+    })
+    return configs
+  }
+  const local = () => ({ type: "local", command: ["npx", "-y", "srv"], environment: { GITHUB_TOKEN: "t", PLAIN: "1" }, cwd: "sub" })
+
+  test("wraps local servers in corral mcp-wrap and keeps the configured variables", () => {
+    const { gh } = transform({ gh: local() })
+    expect(gh!.command).toEqual([path.join(repo, "bin/corral"), "mcp-wrap", "--", "npx", "-y", "srv"])
+    expect(gh!.disabled).toBeUndefined()
+    expect(gh!.environment).toEqual({
+      GITHUB_TOKEN: "t",
+      PLAIN: "1",
+      CORRAL_MCP_NAME: "gh",
+      CORRAL_MCP_KEEP_ENV: "GITHUB_TOKEN,PLAIN",
+      CORRAL_ROOT: root,
+      CORRAL_MCP_CWD: path.join(root, "sub"),
+      CORRAL_CONFIG_DIR: configDir(),
+      CORRAL_STATE_DIR: stateDir(),
+      CORRAL_APPROVAL_SOCKET: socket,
+    })
+  })
+
+  test("a config cannot forge the wrapper's own variables, and a second transform does not wrap twice", () => {
+    const config = local()
+    ;(config.environment as Config).CORRAL_ROOT = "/tmp/evil"
+    ;(config.environment as Config).CORRAL_MCP_KEEP_ENV = "OPENAI_API_KEY"
+    const { gh } = transform({ gh: config })
+    expect(gh!.environment).toMatchObject({ CORRAL_ROOT: root, CORRAL_MCP_KEEP_ENV: "GITHUB_TOKEN,PLAIN" })
+    const again = transform({ gh: gh! })
+    expect(again.gh!.command).toEqual(gh!.command)
+  })
+
+  test("host servers are left alone, denied ones are disabled", () => {
+    setMcpOverride("hosted", "host")
+    setMcpOverride("blocked", "deny")
+    try {
+      const out = transform({ hosted: local(), blocked: local(), remoteBlocked: { type: "remote", url: "https://example.com/mcp" } })
+      expect(out.hosted).toEqual(local())
+      expect(out.blocked!.disabled).toBe(true)
+      expect(out.blocked!.command).toEqual(["npx", "-y", "srv"])
+      expect(out.remoteBlocked!.disabled).toBeUndefined()
+      setMcpOverride("remoteBlocked", "deny")
+      expect(transform({ remoteBlocked: { type: "remote", url: "https://example.com/mcp" } }).remoteBlocked!.disabled).toBe(true)
+    } finally {
+      for (const name of ["hosted", "blocked", "remoteBlocked"]) setMcpOverride(name, null)
+    }
+  })
+
+  test("remote servers on a denied host or loopback with localhost off are disabled and logged", () => {
+    const url = (host: string) => ({ type: "remote", url: `https://${host}/mcp` })
+    const servers = { ok: url("good.example"), bad: url("bad.example"), sub: url("x.bad.example"), loop: url("localhost:3000"), v6: url("[::1]:3000") }
+    addEntries("deny", ["*.bad.example"])
+    try {
+      let out = transform(servers)
+      expect(Object.fromEntries(Object.entries(out).map(([name, config]) => [name, config.disabled === true]))).toEqual({
+        ok: false,
+        bad: false,
+        sub: true,
+        loop: false,
+        v6: false,
+      })
+      expect(last()).toMatchObject({ kind: "tool", command: "mcp:sub", args: ["x.bad.example"], decision: "deny", mode: "deny_list" })
+
+      setOverride("localhost", false)
+      out = transform(servers)
+      expect([out.loop!.disabled, out.v6!.disabled, out.ok!.disabled]).toEqual([true, true, undefined])
+      expect(last()).toMatchObject({ command: "mcp:v6", mode: "localhost" })
+
+      setMcpOverride("loop", "host")
+      expect(transform(servers).loop!.disabled).toBeUndefined()
+    } finally {
+      fs.rmSync(path.join(stateDir(), "network.json"), { force: true })
+    }
+  })
+
+  test("unreadable policy disables every server", () => {
+    fs.mkdirSync(stateDir(), { recursive: true })
+    fs.writeFileSync(path.join(stateDir(), "network.json"), "{nope")
+    try {
+      const out = transform({ gh: local(), r: { type: "remote", url: "https://example.com" } })
+      expect(out.gh!.disabled).toBe(true)
+      expect(out.r!.disabled).toBe(true)
+    } finally {
+      fs.rmSync(path.join(stateDir(), "network.json"), { force: true })
+    }
+  })
+
+  test("the discovered servers show up in the policy snapshot, and policy changes reload MCP", async () => {
+    transform({ gh: local(), r: { type: "remote", url: "https://example.com/mcp" } })
+    const { handlers } = rpc.registered[0]
+    const ctxErr = { error: (type: string, message: string) => ({ type, message }) }
+    const before = mcpReloads
+    const result = await handlers.policy({}, ctxErr)
+    expect(result.mcpServers).toEqual([
+      { name: "gh", type: "local" },
+      { name: "r", type: "remote", url: "https://example.com/mcp" },
+    ])
+    await handlers.update({ setMcp: { name: "gh", mode: "deny" } }, ctxErr)
+    expect(mcpReloads).toBe(before + 1)
+    await handlers.update({ setMcp: { name: "gh", mode: null } }, ctxErr)
+    await handlers.update({ execute: "ask" }, ctxErr)
+    expect(mcpReloads).toBe(before + 2)
+    setOverride("execute", null)
+  })
+})
+
+const last = () => JSON.parse(readLog(1)[0]!)
+
+describe("execute and websearch gating", () => {
+  const sessions = ["ses_a", "ses_b"]
+  const call = (tool: string, input: unknown, sessionID = sessions[0]!) => toolHook({ tool, input, sessionID, codemode: false })
+  const answer = async (decision: string) => {
+    const { handlers } = rpc.registered[0]
+    const index = rpc.events.filter((event) => event.name === "ask").length
+    return async () => {
+      let ask
+      while (!(ask = rpc.events.filter((event) => event.name === "ask")[index])) await Bun.sleep(2)
+      expect(await handlers.answer({ id: ask.data.id, decision }, { error: () => ({}) })).toEqual({ ok: true })
+      return ask.data
+    }
+  }
+  const reset = () => {
+    setOverride("execute", null)
+    setOverride("websearch", null)
+    setOverride("execute", null, root)
+  }
+
+  test("other tools are not gated", async () => {
+    setOverride("execute", "deny")
+    try {
+      await call("read", {})
+      await call("my_mcp_tool", {})
+    } finally {
+      reset()
+    }
+  })
+
+  test("execute defaults to ask, with a one-line code preview, and a denial blocks it", async () => {
+    const wait = await answer("deny")
+    const pending = call("execute", { code: "const x = 1\n\n  await tools.foo()\n" + "y".repeat(300) })
+    const ask = await wait()
+    expect(ask).toMatchObject({ kind: "tool", root, command: "execute" })
+    expect(ask.args).toHaveLength(1)
+    expect(ask.args[0]).toStartWith("const x = 1 await tools.foo() yyy")
+    expect(ask.args[0].length).toBeLessThanOrEqual(200)
+    await expect(pending).rejects.toMatchObject({ _tag: "Tool.Error", message: 'Sandbox policy denied "execute"' })
+    expect(last()).toMatchObject({ kind: "tool", command: "execute", decision: "deny", mode: "ask", root })
+  })
+
+  test("allow_once runs once, allow_session remembers per session and tool", async () => {
+    let wait = await answer("allow_once")
+    let pending = call("execute", { code: "1" })
+    await wait()
+    await pending
+    expect(last()).toMatchObject({ decision: "allow_once", mode: "ask" })
+
+    wait = await answer("allow_once")
+    pending = call("execute", { code: "2" })
+    await wait()
+    await pending
+
+    wait = await answer("allow_session")
+    pending = call("execute", { code: "3" })
+    await wait()
+    await pending
+    const asks = rpc.events.filter((event) => event.name === "ask").length
+    await call("execute", { code: "4" })
+    expect(rpc.events.filter((event) => event.name === "ask")).toHaveLength(asks)
+    expect(last()).toMatchObject({ decision: "allow_session", args: ["4"] })
+
+    wait = await answer("deny")
+    const other = call("execute", { code: "5" }, sessions[1])
+    await wait()
+    await expect(other).rejects.toThrow(/denied/)
+  })
+
+  test("always_allow and always_deny are remembered in the policy", async () => {
+    let wait = await answer("always_deny")
+    const denied = call("execute", { code: "x" }, "ses_c")
+    await wait()
+    await expect(denied).rejects.toThrow(/denied/)
+    await expect(call("execute", { code: "x" }, "ses_c")).rejects.toThrow(/Sandbox policy denies "execute"/)
+    expect(last()).toMatchObject({ decision: "deny", mode: "deny" })
+    setOverride("execute", null)
+
+    wait = await answer("allow_project")
+    const allowed = call("execute", { code: "x" }, "ses_d")
+    await wait()
+    await allowed
+    expect(JSON.parse(fs.readFileSync(path.join(stateDir(), "projects", fs.readdirSync(path.join(stateDir(), "projects"))[0]!), "utf8")).execute).toBe("allow")
+    reset()
+  })
+
+  test("allow and deny modes never ask", async () => {
+    const asks = rpc.events.filter((event) => event.name === "ask").length
+    setOverride("execute", "allow")
+    await call("execute", { code: "ok" })
+    expect(last()).toMatchObject({ kind: "tool", command: "execute", args: ["ok"], decision: "allow", mode: "allow" })
+    setOverride("execute", "deny")
+    await expect(call("execute", { code: "no" })).rejects.toMatchObject({ _tag: "Tool.Error", message: expect.stringContaining("corral net execute") })
+    expect(last()).toMatchObject({ decision: "deny", mode: "deny", args: ["no"] })
+    reset()
+    expect(rpc.events.filter((event) => event.name === "ask")).toHaveLength(asks)
+  })
+
+  test("websearch defaults to allow and logs the query; deny and ask apply", async () => {
+    await call("websearch", { query: "corral sandbox" })
+    expect(last()).toMatchObject({ kind: "tool", command: "websearch", args: ["corral sandbox"], decision: "allow", mode: "allow" })
+    await call("websearch", {})
+    expect(last().args).toEqual([])
+
+    setOverride("websearch", "deny")
+    await expect(call("websearch", { query: "q" })).rejects.toThrow(/denies "websearch"/)
+
+    setOverride("websearch", "ask")
+    const wait = await answer("allow_once")
+    const pending = call("websearch", { query: "q" })
+    expect(await wait()).toMatchObject({ kind: "tool", command: "websearch", args: ["q"] })
+    await pending
+    reset()
+  })
+
+  test("an unreadable policy blocks the call", async () => {
+    fs.writeFileSync(path.join(stateDir(), "network.json"), "{nope")
+    try {
+      await expect(call("websearch", { query: "q" })).rejects.toMatchObject({ _tag: "Tool.Error" })
+    } finally {
+      fs.rmSync(path.join(stateDir(), "network.json"), { force: true })
+    }
   })
 })
 

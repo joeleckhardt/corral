@@ -16,6 +16,8 @@ const TIMEOUT_SECS = 120
 const LOOPBACK = ["localhost", "*.localhost", "127.0.0.1", "::1", "0.0.0.0"]
 
 export type ToolMode = "allow" | "ask" | "deny"
+export type McpMode = "sandbox" | "host" | "deny"
+const MCP_MODES = ["sandbox", "host", "deny"]
 
 export interface Policy {
   preset: string
@@ -26,6 +28,11 @@ export interface Policy {
   readDirs: string[]
   writeDirs: string[]
   tools: Record<string, ToolMode>
+  /** Per MCP server name; servers not listed run `sandbox`ed. */
+  mcp: Record<string, McpMode>
+  /** OpenCode's Code Mode `execute` tool. */
+  execute: ToolMode
+  websearch: ToolMode
 }
 
 export type Overrides = Partial<Policy>
@@ -100,10 +107,20 @@ export function refusedBy(policy: Policy, host: string): "deny_list" | "localhos
 }
 
 const TOOL_NAME = /^[a-z0-9][a-z0-9._+-]*$/i
+const MCP_NAME = /^[a-z0-9][\w.:@+-]*$/i
 const UNSAFE_DIR_CHAR = /["\\\x00-\x1f]/
 
 export function isValidToolName(name: string): boolean {
   return name.length > 0 && name.length <= 64 && name !== "." && name !== ".." && name !== "session" && TOOL_NAME.test(name)
+}
+
+export function isValidMcpName(name: string): boolean {
+  return name.length <= 64 && MCP_NAME.test(name)
+}
+
+/** How `name` runs under `policy`: unconfigured servers are sandboxed. */
+export function mcpMode(policy: Policy, name: string): McpMode {
+  return Object.hasOwn(policy.mcp, name) ? policy.mcp[name]! : "sandbox"
 }
 
 export function normalizeExtraDir(raw: string): string {
@@ -133,6 +150,12 @@ export function normalizeExtraDir(raw: string): string {
     path.join(home, ".gnupg"),
     path.join(home, ".aws"),
     path.join(home, ".config/op"),
+    path.join(home, ".kube"),
+    path.join(home, ".config/gh"),
+    path.join(home, ".config/glab-cli"),
+    path.join(home, "Library/Keychains"),
+    path.join(home, ".docker"),
+    path.join(home, ".terraform.d"),
     configDir(),
     stateDir(),
   ]
@@ -144,7 +167,7 @@ export function normalizeExtraDir(raw: string): string {
         return deny
       }
     })()
-    if (real === denyReal || real.startsWith(denyReal + path.sep)) {
+    if (real === denyReal || real.startsWith(denyReal + path.sep) || denyReal.startsWith(real + path.sep)) {
       throw new CorralError(`refusing to grant protected directory: ${raw}`)
     }
   }
@@ -179,13 +202,31 @@ function toolEntries(file: string, value: unknown): Record<string, ToolMode> {
   return out
 }
 
+function mcpEntries(file: string, value: unknown): Record<string, McpMode> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new CorralError(`${file}: "mcp" must be an object mapping MCP server names to ${MCP_MODES.join(", ")}`)
+  }
+  const out: Record<string, McpMode> = {}
+  for (const [name, mode] of Object.entries(value as Record<string, unknown>)) {
+    if (!isValidMcpName(name)) throw new CorralError(`${file}: invalid MCP server name "${name}"`)
+    if (typeof mode !== "string" || !MCP_MODES.includes(mode)) throw new CorralError(`${file}: mcp["${name}"] must be one of ${MCP_MODES.join(", ")}`)
+    out[name] = mode as McpMode
+  }
+  return out
+}
+
+function toolMode(file: string, key: string, value: unknown): ToolMode {
+  if (typeof value !== "string" || !UNKNOWN.includes(value)) throw new CorralError(`${file}: "${key}" must be one of ${UNKNOWN.join(", ")}`)
+  return value as ToolMode
+}
+
 /** Throws a CorralError naming `file` for anything that is not a valid policy file. */
 function validate(file: string, value: unknown): Overrides {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new CorralError(`${file}: expected a JSON object`)
   const raw = value as Record<string, unknown>
   const result: Overrides = {}
   for (const key of Object.keys(raw)) {
-    if (!["preset", "allow", "deny", "unknown", "localhost", "readDirs", "writeDirs", "tools"].includes(key)) {
+    if (!["preset", "allow", "deny", "unknown", "localhost", "readDirs", "writeDirs", "tools", "mcp", "execute", "websearch"].includes(key)) {
       throw new CorralError(`${file}: unknown key "${key}"`)
     }
   }
@@ -206,6 +247,9 @@ function validate(file: string, value: unknown): Overrides {
   if (raw.readDirs !== undefined) result.readDirs = dirEntries(file, "readDirs", raw.readDirs)
   if (raw.writeDirs !== undefined) result.writeDirs = dirEntries(file, "writeDirs", raw.writeDirs)
   if (raw.tools !== undefined) result.tools = toolEntries(file, raw.tools)
+  if (raw.mcp !== undefined) result.mcp = mcpEntries(file, raw.mcp)
+  if (raw.execute !== undefined) result.execute = toolMode(file, "execute", raw.execute)
+  if (raw.websearch !== undefined) result.websearch = toolMode(file, "websearch", raw.websearch)
   return result
 }
 
@@ -264,6 +308,9 @@ export function loadPolicy(root?: string): Policy {
     readDirs: union(config.readDirs, overrides.readDirs, project.readDirs),
     writeDirs: union(config.writeDirs, overrides.writeDirs, project.writeDirs),
     tools: { ...(config.tools ?? {}), ...(overrides.tools ?? {}), ...(project.tools ?? {}) },
+    mcp: { ...(config.mcp ?? {}), ...(overrides.mcp ?? {}), ...(project.mcp ?? {}) },
+    execute: project.execute ?? overrides.execute ?? config.execute ?? "ask",
+    websearch: project.websearch ?? overrides.websearch ?? config.websearch ?? "allow",
   }
 }
 
@@ -289,7 +336,7 @@ export function nonoNetwork(policy: Policy, socket?: string): Record<string, unk
 
 export type AskResult = "allow_once" | "allow_session" | "deny" | undefined
 export interface AskRequest {
-  kind: "network" | "command"
+  kind: "network" | "command" | "tool"
   root: string
   host?: string
   port?: number
@@ -305,7 +352,7 @@ export interface ApprovalServer {
 }
 
 export function appendLog(entry: {
-  kind?: "network" | "command"
+  kind?: "network" | "command" | "tool"
   root: string
   host?: string
   port?: number
@@ -469,7 +516,7 @@ export function forgetEntries(items: string[], root?: string): void {
   }, root)
 }
 
-export function setOverride(key: "preset" | "unknown" | "localhost", value: string | boolean | null, root?: string): void {
+export function setOverride(key: "preset" | "unknown" | "localhost" | "execute" | "websearch", value: string | boolean | null, root?: string): void {
   updateOverrides((overrides) => {
     if (value === null) delete (overrides as Record<string, unknown>)[key]
     else (overrides as Record<string, unknown>)[key] = value
@@ -509,5 +556,17 @@ export function setToolOverride(name: string, mode: ToolMode | null, root?: stri
     else next[name] = mode
     if (Object.keys(next).length) overrides.tools = next
     else delete overrides.tools
+  }, root)
+}
+
+export function setMcpOverride(name: string, mode: McpMode | null, root?: string): void {
+  if (!isValidMcpName(name)) throw new CorralError(`invalid MCP server name "${name}"`)
+  if (mode !== null && !MCP_MODES.includes(mode)) throw new CorralError(`MCP mode must be one of ${MCP_MODES.join(", ")}`)
+  updateOverrides((overrides) => {
+    const next = { ...(overrides.mcp ?? {}) }
+    if (mode === null) delete next[name]
+    else next[name] = mode
+    if (Object.keys(next).length) overrides.mcp = next
+    else delete overrides.mcp
   }, root)
 }

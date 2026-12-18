@@ -11,10 +11,13 @@ import {
   overridesFile,
   projectOverridesFile,
   readLog,
+  setMcpOverride,
   setOverride,
   setToolOverride,
+  type McpMode,
   type ToolMode,
 } from "./network.ts"
+import { runMcpWrap } from "./mcp-wrapper.ts"
 import { CorralError } from "./sandbox.ts"
 import { runShellWrap } from "./shell-wrapper.ts"
 import { runWebfetchWorker } from "./webfetch.ts"
@@ -23,6 +26,7 @@ const USAGE = `corral ${pkg.version}: run OpenCode's shell and file tools inside
 
 Usage:
   corral shell-wrap <shell args...>                run a shell inside nono (CORRAL_ROOT selects the project)
+  corral mcp-wrap [--] <cmd> <args...>             run an MCP server per policy (CORRAL_ROOT, CORRAL_MCP_NAME select project and server)
   corral helper --serve                            JSON-lines file helper (started by the plugin inside nono)
   corral net [--project [dir]] show                the merged policy and its files
   corral net [--project [dir]] allow|deny <host>.. add to host overrides (moves the entry out of the other list)
@@ -33,6 +37,9 @@ Usage:
   corral net [--project [dir]] dir read|write <dir>...
   corral net [--project [dir]] dir forget <dir>...
   corral net [--project [dir]] tool <name> <allow|ask|deny|reset>
+  corral net [--project [dir]] execute <allow|ask|deny|reset>
+  corral net [--project [dir]] websearch <allow|ask|deny|reset>
+  corral net [--project [dir]] mcp <name> <sandbox|host|deny|reset>
   corral net log [n]                               the last n access decisions (default 50)
   corral version
 `
@@ -40,7 +47,7 @@ Usage:
 function parseProjectFlag(argv: string[]): { project?: string; rest: string[] } {
   if (argv[0] !== "--project" && argv[0] !== "-p") return { rest: argv }
   const next = argv[1]
-  const subcommands = new Set(["show", "allow", "deny", "forget", "unknown", "preset", "localhost", "dir", "tool", "log"])
+  const subcommands = new Set(["show", "allow", "deny", "forget", "unknown", "preset", "localhost", "dir", "tool", "execute", "websearch", "mcp", "log"])
   if (!next || subcommands.has(next)) {
     const cwd = process.env.CORRAL_CWD || process.cwd()
     return { project: path.resolve(cwd), rest: argv.slice(1) }
@@ -98,12 +105,26 @@ function net(rawArgs: string[]): void {
       if (!name || !mode) throw new CorralError("net tool needs <name> <allow|ask|deny|reset>")
       return setToolOverride(name, mode === "reset" ? null : (mode as ToolMode), project)
     }
+    case "execute":
+    case "websearch":
+      if (!args[0]) throw new CorralError(`net ${sub} needs <allow|ask|deny|reset>`)
+      return setOverride(sub, args[0] === "reset" ? null : args[0], project)
+    case "mcp": {
+      const [name, mode] = args
+      if (!name || !mode) throw new CorralError("net mcp needs <name> <sandbox|host|deny|reset>")
+      return setMcpOverride(name, mode === "reset" ? null : (mode as McpMode), project)
+    }
     case "log": {
       const count = Number(args[0] ?? 50)
       if (!Number.isInteger(count) || count < 1) throw new CorralError("net log needs a positive count")
       for (const line of readLog(count)) {
         const e = JSON.parse(line)
-        const target = e.kind === "command" ? `${e.command}${e.args?.length > 1 ? " " + e.args.slice(1).join(" ") : ""}` : `${e.host}:${e.port}`
+        const target =
+          e.kind === "tool"
+            ? `${e.command}${e.args?.length ? " " + e.args.join(" ") : ""}`
+            : e.kind === "command"
+              ? `${e.command}${e.args?.length > 1 ? " " + e.args.slice(1).join(" ") : ""}`
+              : `${e.host}:${e.port}`
         console.log(`${e.time} ${e.decision} ${target} ${e.root}`)
       }
       return
@@ -118,6 +139,9 @@ const [command, ...rest] = process.argv.slice(2)
 switch (command) {
   case "shell-wrap":
     runShellWrap(rest)
+    break
+  case "mcp-wrap":
+    runMcpWrap(rest)
     break
   case "helper":
     if (rest[0] !== "--serve") {

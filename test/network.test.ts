@@ -1,6 +1,7 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import http from "node:http"
+import os from "node:os"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
 import {
@@ -11,12 +12,16 @@ import {
   forgetEntries,
   isConcreteHost,
   isLoopbackHost,
+  isValidMcpName,
   loadPolicy,
   matchHost,
+  mcpMode,
   nonoNetwork,
+  normalizeExtraDir,
   overridesFile,
   projectOverridesFile,
   readLog,
+  setMcpOverride,
   setOverride,
   setToolOverride,
   startApprovalServer,
@@ -56,6 +61,9 @@ const policy = (extra: Partial<Policy> = {}): Policy => ({
   readDirs: [],
   writeDirs: [],
   tools: {},
+  mcp: {},
+  execute: "ask",
+  websearch: "allow",
   ...extra,
 })
 
@@ -197,6 +205,55 @@ describe("loadPolicy", () => {
   })
 })
 
+describe("mcp, execute and websearch", () => {
+  test("defaults: servers are sandboxed, execute asks, websearch is allowed", () => {
+    const loaded = loadPolicy()
+    expect(loaded).toMatchObject({ mcp: {}, execute: "ask", websearch: "allow" })
+    expect(mcpMode(loaded, "github")).toBe("sandbox")
+    expect(mcpMode(loaded, "constructor")).toBe("sandbox")
+  })
+
+  test("layering: mcp merges per server, scalars take the most specific file", () => {
+    const proj = path.join(scratch, "proj-mcp")
+    writeJson(configFile(), { mcp: { a: "host", b: "deny" }, execute: "deny", websearch: "ask" })
+    writeJson(overridesFile(), { mcp: { b: "sandbox" }, execute: "allow" })
+    setMcpOverride("c", "deny", proj)
+    setMcpOverride("a", "sandbox", proj)
+    setOverride("websearch", "deny", proj)
+    expect(loadPolicy()).toMatchObject({ mcp: { a: "host", b: "sandbox" }, execute: "allow", websearch: "ask" })
+    expect(loadPolicy(proj)).toMatchObject({ mcp: { a: "sandbox", b: "sandbox", c: "deny" }, execute: "allow", websearch: "deny" })
+    setMcpOverride("c", null, proj)
+    setMcpOverride("a", null, proj)
+    setOverride("websearch", null, proj)
+    expect(fs.readFileSync(projectOverridesFile(proj), "utf8")).toBe("{}\n")
+    expect(loadPolicy(proj)).toMatchObject({ mcp: { a: "host", b: "sandbox" }, websearch: "ask" })
+  })
+
+  test("setOverride and setMcpOverride persist and validate", () => {
+    setOverride("execute", "deny")
+    setMcpOverride("my-mcp", "host")
+    expect(JSON.parse(fs.readFileSync(overridesFile(), "utf8"))).toEqual({ execute: "deny", mcp: { "my-mcp": "host" } })
+    setMcpOverride("my-mcp", null)
+    expect(JSON.parse(fs.readFileSync(overridesFile(), "utf8"))).toEqual({ execute: "deny" })
+    expect(() => setOverride("execute", "maybe")).toThrow(CorralError)
+    expect(() => setOverride("websearch", true)).toThrow(CorralError)
+    expect(() => setMcpOverride("bad name", "deny")).toThrow(CorralError)
+    expect(() => setMcpOverride("x", "ask" as any)).toThrow(CorralError)
+  })
+
+  test("invalid files fail closed", () => {
+    for (const bad of [{ mcp: [] }, { mcp: { "a b": "deny" } }, { mcp: { a: "allow" } }, { execute: "sandbox" }, { websearch: 1 }]) {
+      writeJson(overridesFile(), bad)
+      expect(() => loadPolicy(), JSON.stringify(bad)).toThrow(CorralError)
+    }
+  })
+
+  test("MCP names", () => {
+    for (const name of ["rune", "my-mcp", "github", "a.b", "srv:1", "x@scope+y", "a_b"]) expect(isValidMcpName(name), name).toBe(true)
+    for (const name of ["", " a", "a b", "-a", "a/b", "a".repeat(65)]) expect(isValidMcpName(name), name).toBe(false)
+  })
+})
+
 describe("nonoNetwork", () => {
   const socket = "/s/x.sock"
   const backend = { corral: { type: "webhook", url: "unix:///s/x.sock", timeout_secs: 120 } }
@@ -238,6 +295,28 @@ describe("nonoNetwork", () => {
     expect(nonoNetwork(policy({ ...empty, localhost: false, deny: ["x.com"] }))).toEqual({ block: true })
     expect(nonoNetwork(policy({ ...empty, localhost: false }), socket)).not.toHaveProperty("block")
     expect(nonoNetwork(policy({ preset: "none", unknown: "allow", localhost: false }))).toEqual({ allow_domain: ["*"], deny_domain: expect.any(Array) })
+  })
+})
+
+describe("normalizeExtraDir", () => {
+  const home = fs.realpathSync(os.homedir())
+
+  test("refuses credential directories and their children", () => {
+    for (const rel of [".ssh", ".kube", ".config/gh", ".config/glab-cli", "Library/Keychains", ".docker", ".terraform.d"]) {
+      expect(() => normalizeExtraDir(path.join(home, rel))).toThrow(/protected directory/)
+      expect(() => normalizeExtraDir(path.join(home, rel, "sub"))).toThrow(/protected directory/)
+    }
+  })
+
+  test("refuses a parent of a protected directory", () => {
+    for (const rel of [".config", "Library"]) {
+      expect(() => normalizeExtraDir(path.join(home, rel))).toThrow(/protected directory/)
+    }
+  })
+
+  test("accepts an ordinary directory", () => {
+    const dir = fs.mkdtempSync(path.join(scratch, "plain-"))
+    expect(normalizeExtraDir(dir)).toBe(dir)
   })
 })
 

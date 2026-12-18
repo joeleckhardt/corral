@@ -15,14 +15,16 @@ import {
   readOverrides,
   readProjectOverrides,
   refusedBy,
+  setMcpOverride,
   setOverride,
   setToolOverride,
   type AskRequest,
   type AskResult,
+  type McpMode,
   type ToolMode,
 } from "./network.ts"
 import { BUILTIN_TOOL_PRESETS, CorralError, describeSandboxPaths, which } from "./sandbox.ts"
-import { DECISIONS, type AskEvent, type Decision, type LogEntry, type PolicyResult, type PolicyScope } from "./rpc.ts"
+import { DECISIONS, type AskEvent, type Decision, type LogEntry, type McpServerInfo, type PolicyResult, type PolicyScope } from "./rpc.ts"
 
 export const ASK_TIMEOUT_MS = 60_000
 const MAX_LOG = 500
@@ -30,7 +32,7 @@ const MAX_LOG = 500
 type Emit = (name: "ask" | "settled", data: Record<string, unknown>) => Promise<void>
 
 interface Pending {
-  kind: "network" | "command"
+  kind: "network" | "command" | "tool"
   root: string
   host?: string
   command?: string
@@ -87,7 +89,15 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
     const remembers = decision === "always_allow" || decision === "always_deny" || decision === "allow_project" || decision === "deny_project"
     const isDeny = decision === "deny" || decision === "deny_project" || decision === "always_deny"
     try {
-      if (entry.kind === "command") {
+      if (entry.kind === "tool") {
+        const cmd = entry.command
+        if (cmd !== "execute" && cmd !== "websearch") throw new CorralError("invalid tool")
+        if (!isDeny && loadPolicy(entry.root)[cmd] === "deny") throw new CorralError(`${cmd} is denied by the current policy`)
+        if (decision === "allow_project") setOverride(cmd, "allow", entry.root)
+        if (decision === "deny_project") setOverride(cmd, "deny", entry.root)
+        if (decision === "always_allow") setOverride(cmd, "allow")
+        if (decision === "always_deny") setOverride(cmd, "deny")
+      } else if (entry.kind === "command") {
         const cmd = entry.command ?? ""
         if (remembers && !isValidToolName(cmd)) throw new CorralError("invalid tool name")
         if (!isDeny && loadPolicy(entry.root).tools[cmd] === "deny") throw new CorralError(`${cmd} is denied by the current policy`)
@@ -127,7 +137,7 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
   return { ask, answer, close }
 }
 
-const snapshot = (root?: string): PolicyResult => {
+const snapshot = (root?: string, mcpServers: McpServerInfo[] = []): PolicyResult => {
   const merged = loadPolicy(root)
   return {
     ...(root ? { root, projectOverridesFile: projectOverridesFile(root) } : {}),
@@ -143,6 +153,7 @@ const snapshot = (root?: string): PolicyResult => {
       installed: Boolean(which(preset.name)),
     })),
     sandboxPaths: describeSandboxPaths({ root, readDirs: merged.readDirs, writeDirs: merged.writeDirs }),
+    mcpServers,
   }
 }
 
@@ -156,12 +167,19 @@ const hostList = (value: unknown): string[] => {
   return value
 }
 
-const SCALARS = ["preset", "unknown", "localhost"] as const
+const SCALARS = ["preset", "unknown", "localhost", "execute", "websearch"] as const
 
-function update(input: unknown, defaultRoot?: string) {
+export interface McpHooks {
+  /** The MCP servers the plugin last saw in OpenCode's config. */
+  servers?: () => McpServerInfo[]
+  /** Called after a change that affects how MCP servers are started, so they can be restarted under the new policy. */
+  changed?: () => void
+}
+
+function update(input: unknown, defaultRoot?: string, mcp: McpHooks = {}) {
   const patch = record(input)
   for (const key of Object.keys(patch)) {
-    if (!["scope", "root", ...SCALARS, "add", "forget", "addDir", "forgetDir", "setTool"].includes(key)) {
+    if (!["scope", "root", ...SCALARS, "add", "forget", "addDir", "forgetDir", "setTool", "setMcp"].includes(key)) {
       throw new CorralError(`unknown key "${key}"`)
     }
   }
@@ -195,7 +213,17 @@ function update(input: unknown, defaultRoot?: string) {
     }
     setToolOverride(name, mode as ToolMode | null, targetRoot)
   }
-  return snapshot(effectiveRoot)
+  if (patch.setMcp !== undefined) {
+    const { name, mode } = record(patch.setMcp)
+    if (typeof name !== "string") throw new CorralError(`"setMcp.name" must be a string`)
+    if (mode !== null && mode !== "sandbox" && mode !== "host" && mode !== "deny") {
+      throw new CorralError(`"setMcp.mode" must be sandbox, host, deny or null`)
+    }
+    setMcpOverride(name, mode as McpMode | null, targetRoot)
+  }
+  const addsDeny = patch.add !== undefined && record(patch.add).list === "deny"
+  if (addsDeny || ["setMcp", "forget", "localhost"].some((key) => patch[key] !== undefined)) mcp.changed?.()
+  return snapshot(effectiveRoot, mcp.servers?.())
 }
 
 function log(input: unknown) {
@@ -224,13 +252,13 @@ const guarded =
     }
   }
 
-export const createHandlers = (asks: Pick<ReturnType<typeof createAsks>, "answer">, root?: string) => ({
+export const createHandlers = (asks: Pick<ReturnType<typeof createAsks>, "answer">, root?: string, mcp: McpHooks = {}) => ({
   policy: guarded((input) => {
     const requested = input === undefined ? {} : record(input)
     const target = typeof requested.root === "string" && requested.root.startsWith("/") ? requested.root : root
-    return snapshot(target)
+    return snapshot(target, mcp.servers?.())
   }),
-  update: guarded((input) => update(input, root)),
+  update: guarded((input) => update(input, root, mcp)),
   log: guarded(log),
   answer: guarded((input) => {
     const { id, decision } = record(input)

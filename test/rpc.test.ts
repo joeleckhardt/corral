@@ -183,6 +183,42 @@ describe("ask and answer", () => {
     expect(fs.existsSync(overridesFile()) ? JSON.parse(fs.readFileSync(overridesFile(), "utf8")) : {}).toEqual({ unknown: "ask" })
   })
 
+  test("tool asks remember execute and websearch decisions, and refuse other tools or a newer deny", async () => {
+    const events: any[] = []
+    const asks = createAsks(async (name, data) => void events.push({ name, data }))
+    const ask = (command: string) => {
+      const result = asks.ask({ kind: "tool", root: "/proj", command, args: ["q"] })
+      return { result, event: events.findLast((event) => event.name === "ask").data as AskEvent }
+    }
+    const cases = [
+      ["websearch", "always_allow", "allow_session", { websearch: "allow" }],
+      ["websearch", "always_deny", "deny", { websearch: "deny" }],
+      ["execute", "always_allow", "allow_session", { websearch: "deny", execute: "allow" }],
+      ["execute", "allow_once", "allow_once", { websearch: "deny", execute: "allow" }],
+    ] as const
+    for (const [command, decision, expected, stored] of cases) {
+      const { result, event } = ask(command)
+      expect(event).toMatchObject({ kind: "tool", root: "/proj", command, args: ["q"] })
+      expect(asks.answer(event.id, decision)).toBe(true)
+      expect(await result).toBe(expected)
+      expect(JSON.parse(fs.readFileSync(overridesFile(), "utf8"))).toMatchObject(stored)
+    }
+
+    const project = ask("websearch")
+    expect(asks.answer(project.event.id, "deny_project")).toBe(true)
+    expect(JSON.parse(fs.readFileSync(projectOverridesFile("/proj"), "utf8"))).toEqual({ websearch: "deny" })
+    expect(await project.result).toBe("deny")
+
+    const denied = ask("execute")
+    setOverride("execute", "deny", "/proj")
+    expect(() => asks.answer(denied.event.id, "allow_session")).toThrow(/denied by the current policy/)
+    expect(await denied.result).toBeUndefined()
+
+    const other = ask("bash")
+    expect(() => asks.answer(other.event.id, "always_allow")).toThrow(CorralError)
+    expect(await other.result).toBeUndefined()
+  })
+
   test("closing denies what is pending and everything asked afterwards", async () => {
     const { asks, events, server, waitAsk } = await setup()
     try {
@@ -229,6 +265,9 @@ describe("rpc handlers", () => {
       readDirs: [],
       writeDirs: [],
       tools: {},
+      mcp: {},
+      execute: "ask",
+      websearch: "allow",
     })
     expect(initial.overrides).toEqual({ unknown: "ask" })
     expect(initial.projectOverrides).toEqual({})
@@ -253,6 +292,24 @@ describe("rpc handlers", () => {
     expect(projReset.merged.localhost).toBe(false)
     expect(((await handlers.update({ forget: ["a.com", "b.com"] }, context)) as any).overrides.deny).toEqual([])
     expect(await handlers.log({ count: 5 }, context)).toEqual({ entries: [] })
+  })
+
+  test("update sets execute, websearch and mcp modes and validates them", async () => {
+    const changes: number[] = []
+    const h = createHandlers(createAsks(async () => {}), "/proj", { servers: () => [{ name: "gh", type: "local" }], changed: () => void changes.push(1) })
+    const result: any = await h.update({ execute: "deny", websearch: "ask", setMcp: { name: "gh", mode: "host" } }, context)
+    expect(result.overrides).toMatchObject({ execute: "deny", websearch: "ask", mcp: { gh: "host" } })
+    expect(result.merged).toMatchObject({ execute: "deny", websearch: "ask", mcp: { gh: "host" } })
+    expect(result.mcpServers).toEqual([{ name: "gh", type: "local" }])
+    expect(changes).toHaveLength(1)
+    const project: any = await h.update({ scope: "project", setMcp: { name: "gh", mode: "deny" }, execute: "allow" }, context)
+    expect(project.projectOverrides).toEqual({ execute: "allow", mcp: { gh: "deny" } })
+    expect(project.merged).toMatchObject({ execute: "allow", mcp: { gh: "deny" } })
+    const reset: any = await h.update({ setMcp: { name: "gh", mode: null }, execute: null, websearch: null }, context)
+    expect(reset.overrides).toEqual({ unknown: "ask" })
+    for (const bad of [{ execute: "sandbox" }, { setMcp: { name: "gh", mode: "ask" } }, { setMcp: { name: "bad name", mode: "deny" } }, { setMcp: { name: 1, mode: null } }]) {
+      expect(await h.update(bad, context)).toMatchObject({ type: "invalid" })
+    }
   })
 
   test("update applies to the latest overrides, not a snapshot", async () => {

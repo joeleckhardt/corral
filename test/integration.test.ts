@@ -10,6 +10,7 @@ import {
   configFile,
   forgetDirEntries,
   readLog,
+  setMcpOverride,
   setOverride,
   setToolOverride,
   startApprovalServer,
@@ -1002,6 +1003,20 @@ describe("shell wrapper", () => {
       }
     })
 
+    test("mediated CLI tools cannot write protected paths", async () => {
+      try {
+        setToolOverride("touch", "allow", root)
+        const result = await runAsync("touch .git/hooks/evil .opencode/evil .envrc; touch ok.txt")
+        expect(result.stderr).toContain("Operation not permitted")
+        expect(fs.existsSync(file(".git/hooks/evil"))).toBe(false)
+        expect(fs.existsSync(file(".opencode/evil"))).toBe(false)
+        expect(fs.existsSync(file("ok.txt"))).toBe(true)
+      } finally {
+        setToolOverride("touch", null, root)
+        fs.rmSync(file("ok.txt"), { force: true })
+      }
+    })
+
     test("mediated CLI tools respect session deny_domain instead of bypassing the proxy", async () => {
       try {
         addEntries("deny", ["example.com"], false, root)
@@ -1012,5 +1027,96 @@ describe("shell wrapper", () => {
         setToolOverride("curl", null, root)
       }
     })
+  })
+})
+
+describe("mcp wrapper", () => {
+  const corral = path.join(repo, "bin/corral")
+  const xdg = projectsTemp(".corral-xdg-")
+  const xdgEnv = { XDG_CONFIG_HOME: path.join(xdg, "config"), XDG_STATE_HOME: path.join(xdg, "state") }
+  const baseEnv = { PATH: process.env.PATH!, HOME: home, TMPDIR: process.env.TMPDIR ?? os.tmpdir(), ...xdgEnv }
+  const saved = { config: process.env.XDG_CONFIG_HOME, state: process.env.XDG_STATE_HOME }
+  beforeAll(() => Object.assign(process.env, xdgEnv))
+  afterAll(() => {
+    for (const [name, value] of [["XDG_CONFIG_HOME", saved.config], ["XDG_STATE_HOME", saved.state]] as const) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    fs.rmSync(xdg, { recursive: true, force: true })
+  })
+  beforeEach(() => fs.rmSync(path.join(xdg, "state/corral/network.json"), { force: true }))
+
+  const wrap = (command: string, env: Record<string, string> = {}, name = "srv") =>
+    spawnSync(corral, ["mcp-wrap", "--", "/bin/sh", "-c", command], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...baseEnv, CORRAL_ROOT: root, CORRAL_MCP_NAME: name, ...env },
+    })
+
+  test("sandbox is the default: the server runs in the project, cannot write elsewhere, and keeps stdio and exit codes", () => {
+    const ok = wrap("pwd; echo hi > mcp-made.txt; cat")
+    expect(ok.status).toBe(0)
+    expect(ok.stdout).toBe(root + "\n")
+    expect(fs.readFileSync(file("mcp-made.txt"), "utf8")).toBe("hi\n")
+    fs.rmSync(file("mcp-made.txt"))
+    expect(wrap("exit 7").status).toBe(7)
+    expect(spawnSync(corral, ["mcp-wrap", "--", "/bin/cat"], { cwd: root, input: "from stdin", encoding: "utf8", env: { ...baseEnv, CORRAL_ROOT: root, CORRAL_MCP_NAME: "srv" } }).stdout).toBe("from stdin")
+
+    const out = wrap(`echo x > ${outside}/mcp.txt; ls ${home}/.ssh`)
+    expect(out.stderr).toContain("Operation not permitted")
+    expect(fs.existsSync(path.join(outside, "mcp.txt"))).toBe(false)
+    expect(wrap("echo x >> .envrc").stderr).toContain("Operation not permitted")
+  })
+
+  test("host secrets and corral's variables are scrubbed, explicitly configured ones are kept", () => {
+    const result = wrap("env", {
+      OPENAI_API_KEY: "host-secret",
+      MY_SERVICE_TOKEN: "host-token",
+      GITHUB_TOKEN: "configured",
+      PLAIN: "1",
+      CORRAL_MCP_KEEP_ENV: "GITHUB_TOKEN,PLAIN",
+    })
+    expect(result.stdout).toContain("GITHUB_TOKEN=configured\n")
+    expect(result.stdout).toContain("PLAIN=1\n")
+    expect(result.stdout).not.toContain("host-secret")
+    expect(result.stdout).not.toContain("host-token")
+    expect(result.stdout).not.toContain("CORRAL_")
+  })
+
+  test("the working directory must be inside the root", () => {
+    fs.mkdirSync(file("mcp-sub"), { recursive: true })
+    expect(wrap("pwd", { CORRAL_MCP_CWD: file("mcp-sub") }).stdout).toBe(file("mcp-sub") + "\n")
+    const bad = wrap("echo SHOULD-NOT-RUN", { CORRAL_MCP_CWD: outside })
+    expect(bad.status).toBe(126)
+    expect(bad.stdout).toBe("")
+  })
+
+  test("deny refuses to start, host runs outside nono without corral's variables", () => {
+    setMcpOverride("srv", "deny")
+    const denied = wrap("echo SHOULD-NOT-RUN")
+    expect(denied.status).toBe(126)
+    expect(denied.stdout).toBe("")
+    expect(denied.stderr).toContain("denied by policy")
+
+    setMcpOverride("srv", "host")
+    fs.writeFileSync(path.join(outside, "host-probe"), "")
+    const host = wrap(`echo x > ${outside}/mcp-host.txt && echo wrote; env`, { OPENAI_API_KEY: "kept-on-host" })
+    expect(host.stdout).toContain("wrote\n")
+    expect(fs.existsSync(path.join(outside, "mcp-host.txt"))).toBe(true)
+    expect(host.stdout).toContain("OPENAI_API_KEY=kept-on-host")
+    expect(host.stdout).not.toContain("CORRAL_")
+    fs.rmSync(path.join(outside, "mcp-host.txt"))
+    setMcpOverride("srv", null)
+  })
+
+  test("fails closed without a root, a server name or a command, and on a bad policy file", () => {
+    expect(wrap("echo SHOULD-NOT-RUN", { CORRAL_ROOT: "" }).status).toBe(126)
+    expect(wrap("echo SHOULD-NOT-RUN", {}, "").status).toBe(126)
+    expect(spawnSync(corral, ["mcp-wrap"], { cwd: root, encoding: "utf8", env: { ...baseEnv, CORRAL_ROOT: root, CORRAL_MCP_NAME: "srv" } }).status).toBe(126)
+    fs.mkdirSync(path.join(xdg, "state/corral"), { recursive: true })
+    fs.writeFileSync(path.join(xdg, "state/corral/network.json"), "{nope")
+    const broken = wrap("echo SHOULD-NOT-RUN")
+    expect(broken.status).toBe(126)
+    expect(broken.stdout).toBe("")
   })
 })

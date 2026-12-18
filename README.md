@@ -102,7 +102,10 @@ Policy is loaded from optional JSON files (all fields optional):
   "allow": ["*.mycompany.dev"],
   "deny": ["pastebin.com"],
   "unknown": "allow",
-  "localhost": true
+  "localhost": true,
+  "mcp": { "github": "host", "untrusted": "deny" },
+  "execute": "ask",
+  "websearch": "allow"
 }
 ```
 
@@ -115,6 +118,9 @@ Policy is loaded from optional JSON files (all fields optional):
   - `"ask"` — prompt via the OpenCode Desktop approval dialog (denies after 60 seconds or if no Desktop window answers)
   - `"deny"` — block
 - **`localhost`** (default `true`): allow sandboxed processes to connect to and listen on localhost ports (needed for local dev servers). Turning it off also blocks loopback addresses through the proxy. Note that macOS Seatbelt cannot restrict binding by interface, so with `true` a dev server started by the agent may be reachable on the LAN.
+- **`mcp`** (default `{}`): maps an MCP server name from your OpenCode config to `"sandbox"`, `"host"` or `"deny"`. Servers not listed run `"sandbox"`ed. Per-server entries merge across config, global and project files, the most specific one winning.
+- **`execute`** (default `"ask"`): OpenCode's Code Mode `execute` tool. `"allow"`, `"ask"` or `"deny"`.
+- **`websearch`** (default `"allow"`): OpenCode's built-in `websearch` tool. `"allow"`, `"ask"` or `"deny"`.
 
 ### Managing from Desktop
 
@@ -122,10 +128,10 @@ In **Settings → Corral** (when corral is loaded globally), the page is split i
 
 - **Network:** switch scope between **This project** and **Global**, configure `preset`, `unknown` ("Other hosts"), `localhost`, and allowed/denied host patterns (`from config`, `global`, `project`).
 - **Directories:** add extra read-only or read-write directories per project or globally (with a native folder picker in Desktop). Changes apply immediately on the next tool call and restart the file helper automatically.
-- **CLI Tools:** mediate CLI tools (`aws`, `glab`, `gh`, `kubectl`, `terraform`, or any custom executable on `PATH`) in their own nono sub-sandbox with **Allow**, **Ask**, or **Deny** (globally or per project). Credentials (e.g. `~/.aws`, `~/.config/glab-cli`, macOS keychain) stay inaccessible to the agent shell and are only granted inside the mediated tool's sub-sandbox.
-- **Access Log:** filterable history of recent network and CLI tool decisions with one-click **Allow** / **Deny** buttons.
+- **Tools & MCP:** set **Code Mode (execute)** and **Web Search (websearch)** to Allow, Ask or Deny; set each MCP server (the ones found in OpenCode's config, or any name you type) to **Sandbox**, **Host** or **Deny**; and mediate CLI tools (`aws`, `glab`, `gh`, `kubectl`, `terraform`, or any custom executable on `PATH`) in their own nono sub-sandbox with **Allow**, **Ask**, or **Deny** (globally or per project). Credentials (e.g. `~/.aws`, `~/.config/glab-cli`, macOS keychain) stay inaccessible to the agent shell and are only granted inside the mediated tool's sub-sandbox.
+- **Access Log:** filterable history of recent network, CLI tool and built-in tool decisions with one-click **Allow** / **Deny** buttons.
 
-When **Other hosts** or a mediated **CLI tool** is set to **Ask**, reaching an unknown host or invoking that tool opens an approval dialog in every Desktop window (and sends a system notification if the app is in the background) with choices: **Deny**, **Allow once**, **Allow for this command**, **Allow for this project**, **Always allow**, and **Always deny**.
+When **Other hosts**, a mediated **CLI tool**, **execute** or **websearch** is set to **Ask**, reaching an unknown host or invoking that tool opens an approval dialog in every Desktop window (and sends a system notification if the app is in the background) with choices: **Deny**, **Allow once**, **Allow for this command**, **Allow for this project**, **Always allow**, and **Always deny**.
 
 All UI edits write to `~/.local/state/corral/network.json` (global) or `~/.local/state/corral/projects/<hash>.json` (per project), the same files `corral net` uses. The plugin's RPC requires the OpenCode server password, which sandboxed processes do not have, so the agent cannot answer its own prompts or modify policy.
 
@@ -144,6 +150,9 @@ bin/corral net dir write ~/work/scratch
 bin/corral net dir forget ~/work/shared
 bin/corral net tool aws ask         # allow | ask | deny | reset
 bin/corral net tool glab allow
+bin/corral net execute ask          # allow | ask | deny | reset
+bin/corral net websearch deny       # allow | ask | deny | reset
+bin/corral net mcp github host      # sandbox | host | deny | reset
 bin/corral net log 20
 
 # Per-project overrides (defaults to current directory if no path is given):
@@ -151,6 +160,8 @@ bin/corral net --project allow api.linear.app
 bin/corral net --project /path/to/repo localhost off
 bin/corral net --project dir read ~/work/shared
 bin/corral net --project tool aws ask
+bin/corral net --project mcp github deny
+bin/corral net --project execute allow
 bin/corral net --project localhost reset
 ```
 
@@ -164,16 +175,20 @@ Changes take effect on the next command and for any new unknown hosts on running
 - **Protected paths inside the project:** `.git` (cannot be renamed away), `.git/hooks`, `.git/config`, `.git/config.worktree`, `.opencode`, `opencode.json*`, and `.envrc` (plus symlink targets of any of these) are read-only inside the sandbox. Corral's own checkout, `~/.config/corral`, and `~/.local/state/corral` are read-only too. For git worktrees, the main repository's `hooks`, `config`, and `config.worktree` are protected after verifying worktree pointers.
 - **Launcher:** `bin/corral` starts Bun from corral's package directory with `--no-env-file`, so an untrusted workspace's `bunfig.toml` or `.env` is never loaded outside the sandbox.
 - **1Password SSH commit signing:** when your global git config sets `gpg.ssh.program` to `op-ssh-sign` and the 1Password SSH agent socket is present, corral adds a nono `command_policies` shim for `op-ssh-sign` restricted to git signing/verification (`-Y sign|verify|check-novalidate -n git` and `-Y find-principals`) and points `git` at the shim via `GIT_CONFIG_*`. Only `op-ssh-sign` can reach the 1Password agent socket; all other processes in the sandbox remain denied.
+- **MCP servers:** a `ctx.mcp.transform` hook rewrites every local server's command to `corral mcp-wrap -- <command>`, which re-reads the policy on each start and then runs the server inside `nono` in the project (`sandbox`), directly on the host (`host`), or refuses to start (`deny`). A denied server is also marked `disabled` in OpenCode. Only variables set in that server's own `environment` keep a secret-looking name; everything else secret-looking from the host is dropped, as for shell commands. Remote servers cannot be sandboxed, so they are disabled when `deny` is set or when their host is on the deny list (or is loopback while `localhost` is off). Changing MCP, deny-list or localhost policy from Desktop reloads MCP servers; after `corral net` edits, reload OpenCode.
+- **`execute` and `websearch`:** an `execute.before` tool hook applies the `execute` and `websearch` modes to every call. **Ask** opens the approval dialog with a one-line preview of the code or query (up to 200 characters); **Allow for this command** lasts for the rest of that OpenCode session. A denial fails the call with a tool error. Every decision is logged.
 - **Fail closed once active:** hooks are always installed. An invalid root, missing `nono`, invalid network policy, or crashed helper fails the tool call with an error instead of falling back to unsandboxed execution.
 
 ## Known limitations
 
-- Only `shell`, `read`, `edit`, `write`, `patch`, `glob`, `grep`, and `webfetch` are sandboxed. `websearch`, MCP servers, LSP, formatters, and the Desktop terminal pane (PTYs) still run unsandboxed.
+- Only `shell`, `read`, `edit`, `write`, `patch`, `glob`, `grep`, `webfetch` and local MCP servers are sandboxed. LSP, formatters, and the Desktop terminal pane (PTYs) still run unsandboxed.
+- `execute` (Code Mode) and `websearch` are gated, not sandboxed: once allowed they run in OpenCode's own process, and `websearch` sends its query to the search provider. Code Mode programs can call other tools, so leave `execute` on `ask` or `deny` unless you trust the session.
+- Sandboxed MCP servers see the project, the network policy and nono's runtime defaults only. A server that needs other host files or credentials must be set to `host` (or the directory added under Directories). Remote MCP servers are only filtered by host, not sandboxed, and MCP servers outside the project's `opencode.json` (managed or well-known config) go through the same transform.
 - Nono's default profile allows writes to `$TMPDIR` outside the project.
 - Multi-file `patch` is not atomic: if the sandbox refuses a later file, earlier files remain modified.
 - OpenCode v2 has a cold-start race where the first shell command at a location can run before plugins finish loading, bypassing the sandbox until the plugin is active.
 - Replacing the shell with `corral-shell` affects OpenCode's shell detection after the hook; shell-specific syntax handling in Desktop is untested.
-- Network policy applies to sandboxed shell commands and `webfetch`. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect, macOS DNS lookups still go out, and `unknown: "ask"` denies unless an OpenCode Desktop window answers in time (TUI-only and headless `opencode serve` sessions never answer). There is no credential proxy yet.
+- Network policy applies to sandboxed shell commands, `webfetch` and sandboxed MCP servers. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect, macOS DNS lookups still go out, and `unknown: "ask"` denies unless an OpenCode Desktop window answers in time (TUI-only and headless `opencode serve` sessions never answer). There is no credential proxy yet.
 - macOS only.
 - The OpenCode GUI plugin API (`./gui-experimental`) is experimental and may change between releases.
 
