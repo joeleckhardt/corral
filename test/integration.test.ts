@@ -16,7 +16,7 @@ import {
   startApprovalServer,
   type ApprovalServer,
 } from "../src/network.ts"
-import { detectOnePasswordSigning } from "../src/sandbox.ts"
+import { detectOnePasswordSigning, projectTempDir } from "../src/sandbox.ts"
 import type { PingResult } from "../src/types.ts"
 import { runSandboxedWebfetch } from "../src/webfetch.ts"
 import { home, projectsTemp, repo, seedProject, sh, tempProject } from "./util.ts"
@@ -636,6 +636,21 @@ describe("shell wrapper", () => {
     expect(fs.existsSync(path.join(outside, "new.txt"))).toBe(false)
   })
 
+  test("TMPDIR is a private per-project directory and the host temp directories are denied", () => {
+    const secret = `/tmp/corral-int-secret-${process.pid}`
+    fs.writeFileSync(secret, "secret")
+    try {
+      const result = run(`echo "$TMPDIR"; echo ok > "$TMPDIR/x"; cat "$TMPDIR/x"; echo x > /tmp/corral-int-w; cat ${secret}; echo hi > /dev/null`)
+      const [tmpDir, written] = result.stdout.split("\n")
+      expect(tmpDir).toBe(projectTempDir(root))
+      expect(written).toBe("ok")
+      expect(result.stderr.match(/Operation not permitted/g)?.length).toBe(2)
+      expect(fs.existsSync("/tmp/corral-int-w")).toBe(false)
+    } finally {
+      fs.rmSync(secret, { force: true })
+    }
+  })
+
   test("protected paths are read-only", () => {
     for (const target of [".git/hooks/evil", ".git/config", ".opencode/x", "opencode.json", "opencode.jsonc", ".envrc"]) {
       const result = run(`echo x >> ${target}`)
@@ -1000,6 +1015,27 @@ describe("shell wrapper", () => {
       } finally {
         setToolOverride("uname", null, root)
         await cmdApproval.close()
+      }
+    })
+
+    test("mediated CLI tools refuse denied arguments in every mode and still run otherwise", async () => {
+      try {
+        setToolOverride("gh", "allow", root)
+        const bin = path.join(xdg, "bin")
+        fs.mkdirSync(bin, { recursive: true })
+        fs.writeFileSync(path.join(bin, "gh"), "#!/bin/sh\necho gh-ran \"$@\"\n", { mode: 0o755 })
+        const env = { PATH: `${bin}:${baseEnv.PATH}` }
+        const run = (command: string) => runAsync(command, env)
+        const ok = await run("gh pr list")
+        expect(ok.stdout).toBe("gh-ran pr list\n")
+        for (const denied of ["gh auth token", "gh --hostname x auth token", "gh auth status --show-token"]) {
+          const result = await run(denied)
+          expect(result.status, denied).not.toBe(0)
+          expect(result.stdout, denied).toBe("")
+          expect(result.stderr, denied).toContain("Credential export is blocked")
+        }
+      } finally {
+        setToolOverride("gh", null, root)
       }
     })
 

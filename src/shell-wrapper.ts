@@ -75,7 +75,7 @@ export function runShellWrap(args: string[]): void {
     fail(`refused to sandbox this command: ${(error as Error).message}`)
   }
 
-  let childEnv = scrubEnv(env)
+  let childEnv: Record<string, string> = { ...scrubEnv(env), TMPDIR: nono.tmpDir }
   // Point git at the shimmed `op-ssh-sign` on PATH instead of the absolute path in global git config.
   if (signing) childEnv = appendGitConfigEnv(childEnv, "gpg.ssh.program", "op-ssh-sign")
   const child = spawn(nono.bin, nono.args, { cwd, env: childEnv, stdio: "inherit" })

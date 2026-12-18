@@ -141,10 +141,8 @@ export function resolveGitCommonDir(root: string): string | null {
 
 const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]]/g, "\\$&")
 
-/** Runtime profiles live outside $TMPDIR and the workspace, so a sandboxed child cannot rewrite them. */
-function profileDir(): string {
-  const dir = path.join(os.homedir(), ".local/state/corral/profiles")
-  if (UNSAFE_PATH.test(dir)) throw new CorralError(`profile directory contains unsupported characters: ${dir}`)
+function privateDir(dir: string, label: string): string {
+  if (UNSAFE_PATH.test(dir)) throw new CorralError(`${label} contains unsupported characters: ${dir}`)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const stat = fs.lstatSync(dir)
   if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0) {
@@ -153,8 +151,39 @@ function profileDir(): string {
   return fs.realpathSync(dir)
 }
 
-/** macOS Seatbelt rules that keep config-like files read-only inside the writable root. */
-export function buildSeatbeltRules(root: string, gitCommonDir?: string | null, protectedDir = profileDir()): string[] {
+/** Runtime profiles live outside $TMPDIR and the workspace, so a sandboxed child cannot rewrite them. */
+function profileDir(): string {
+  return privateDir(path.join(os.homedir(), ".local/state/corral/profiles"), "profile directory")
+}
+
+/** Path of the per-project `$TMPDIR` without creating it on disk. `root` must already be a realpath. */
+function projectTempDirPath(root: string): string {
+  return path.join(stateDir(), "tmp", createHash("sha256").update(root).digest("hex").slice(0, 16))
+}
+
+/**
+ * The only temp directory a sandboxed process for `root` can use, passed to it as `$TMPDIR`. It lives in corral's
+ * state directory, outside the macOS temp directories the sandbox denies, so projects cannot read each other's or the host's temp files.
+ * `root` must already be a realpath (see `validateRoot`).
+ */
+export function projectTempDir(root: string): string {
+  privateDir(path.join(stateDir(), "tmp"), "temp directory")
+  return privateDir(projectTempDirPath(root), "temp directory")
+}
+
+// Reads are denied too: `system_read_macos` grants /private (and so every temp directory) read-only.
+const HOST_TEMP_DIRS = ["/private/tmp", "/private/var/tmp", "/private/var/folders"]
+
+/**
+ * macOS Seatbelt rules that keep config-like files read-only inside the writable root and hide the host's temp directories.
+ * `granted` lists the directories the sandbox is given; any that live in a temp directory (a project under `$TMPDIR`) stay accessible.
+ */
+export function buildSeatbeltRules(
+  root: string,
+  gitCommonDir?: string | null,
+  protectedDir = profileDir(),
+  granted: string[] = [root, ...(gitCommonDir ? [gitCommonDir] : [])],
+): string[] {
   const q = JSON.stringify
   const packageReal = fs.realpathSync(packageRoot)
   if (UNSAFE_PATH.test(packageReal)) throw new CorralError(`corral install path contains unsupported characters: ${packageReal}`)
@@ -162,9 +191,17 @@ export function buildSeatbeltRules(root: string, gitCommonDir?: string | null, p
   for (const dir of corralDirs) {
     if (UNSAFE_PATH.test(dir)) throw new CorralError(`corral directory contains unsupported characters: ${dir}`)
   }
+  // The sandbox's own temp directory lives inside the state directory, so the state directory deny must not cover it.
+  const tmpDir = projectTempDir(root)
+  // A project (or granted directory) that itself lives in a temp directory must stay accessible.
+  const exempted = [...granted, tmpDir].filter((p) => HOST_TEMP_DIRS.some((dir) => p === dir || p.startsWith(dir + path.sep)))
+  for (const p of exempted) if (UNSAFE_PATH.test(p)) throw new CorralError(`sandbox path contains unsupported characters: ${p}`)
+  const hostTemp = `(require-any ${HOST_TEMP_DIRS.map((dir) => `(subpath ${q(dir)})`).join(" ")})`
+  const exempt = exempted.length ? ` (require-not (require-any ${exempted.map((p) => `(subpath ${q(p)})`).join(" ")}))` : ""
   const rules = [
+    `(deny file-read-data file-write* (require-all ${hostTemp}${exempt}))`,
     `(deny file-write* (subpath ${q(protectedDir)}))`,
-    ...corralDirs.map((dir) => `(deny file-write* (subpath ${q(dir)}))`),
+    ...corralDirs.map((dir) => `(deny file-write* (require-all (subpath ${q(dir)}) (require-not (subpath ${q(tmpDir)}))))`),
     `(deny file-write* (subpath ${q(packageReal)}))`,
     `(deny file-write* (subpath ${q(path.join(root, ".git/hooks"))}))`,
     `(deny file-write* (literal ${q(path.join(root, ".git/config"))}))`,
@@ -314,10 +351,10 @@ export function detectOnePasswordSigning(input?: {
 }
 
 /** Nono command_policies section that mediates `op-ssh-sign` in its own sandbox with access to 1Password's agent socket. */
-export function buildOnePasswordCommandPolicies(signing: OnePasswordSigning): Record<string, unknown> {
+export function buildOnePasswordCommandPolicies(signing: OnePasswordSigning, tmpDir: string): Record<string, unknown> {
   const sandbox: Record<string, unknown> = {
-    fs_read: [".", "/tmp", "$TMPDIR", "/usr/bin"],
-    fs_write: ["/tmp", "$TMPDIR"],
+    fs_read: [".", tmpDir, "/usr/bin"],
+    fs_write: [tmpDir],
     environment: { set_vars: { SSH_AUTH_SOCK: signing.socket } },
     unix_socket_bind: [signing.socket],
   }
@@ -353,7 +390,15 @@ export interface ToolPreset {
   keychainAccess?: "read" | "readwrite"
   allowEnv?: string[]
   allowDomains?: string[]
+  /**
+   * Invocations refused even when the tool is allowed: ones that print or export the credentials the tool is given.
+   * nono accepts one matcher per rule. `contains` matches consecutive arguments anywhere, so global flags before the subcommand
+   * (`aws --profile x configure get`) cannot evade it; `prefix` anchors at the first argument and is only safe for tools without such flags.
+   */
+  denyArgs?: Array<{ prefix?: string[]; contains?: string[]; reason: string }>
 }
+
+const CREDENTIAL_EXPORT = "Credential export is blocked in the sandbox"
 
 export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
   {
@@ -363,6 +408,10 @@ export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
     fsWrite: ["$HOME/.aws/sso/cache", "$HOME/.aws/cli/cache"],
     allowEnv: ["AWS_*"],
     allowDomains: ["*.amazonaws.com", "*.aws.amazon.com"],
+    denyArgs: [
+      { contains: ["configure", "export-credentials"], reason: CREDENTIAL_EXPORT },
+      { contains: ["configure", "get"], reason: CREDENTIAL_EXPORT },
+    ],
   },
   {
     name: "glab",
@@ -371,6 +420,10 @@ export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
     keychainAccess: "read",
     allowEnv: ["GITLAB_*", "GLAB_*"],
     allowDomains: ["gitlab.com", "*.gitlab.com"],
+    denyArgs: [
+      { contains: ["--show-token"], reason: CREDENTIAL_EXPORT },
+      { contains: ["config", "get", "token"], reason: CREDENTIAL_EXPORT },
+    ],
   },
   {
     name: "gh",
@@ -379,6 +432,10 @@ export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
     keychainAccess: "read",
     allowEnv: ["GH_*", "GITHUB_*"],
     allowDomains: ["github.com", "api.github.com", "*.githubusercontent.com"],
+    denyArgs: [
+      { contains: ["auth", "token"], reason: CREDENTIAL_EXPORT },
+      { contains: ["--show-token"], reason: CREDENTIAL_EXPORT },
+    ],
   },
   {
     name: "kubectl",
@@ -386,6 +443,8 @@ export const BUILTIN_TOOL_PRESETS: readonly ToolPreset[] = [
     fsRead: ["$HOME/.kube"],
     fsWrite: ["$HOME/.kube/cache"],
     allowEnv: ["KUBECONFIG", "KUBECTL_*"],
+    // `config view --raw` prints client certificates and tokens; a rule cannot combine both matchers, so all of `config view` is blocked.
+    denyArgs: [{ contains: ["config", "view"], reason: "Kubeconfig export is blocked in the sandbox" }],
   },
   {
     name: "terraform",
@@ -431,7 +490,9 @@ export function describeSandboxPaths(input: {
   for (const dir of input.writeDirs ?? []) {
     entries.push({ path: dir, access: "readwrite", reason: "Extra writable directory" })
   }
-  entries.push({ path: "$TMPDIR (/tmp, /var/folders)", access: "readwrite", reason: "macOS temp directories (nono default)" })
+  if (root) {
+    entries.push({ path: projectTempDirPath(root), access: "readwrite", reason: "Private $TMPDIR for this project" })
+  }
 
   for (const dir of input.readDirs ?? []) {
     entries.push({ path: dir, access: "readonly", reason: "Extra read-only directory" })
@@ -458,6 +519,7 @@ export function describeSandboxPaths(input: {
   for (const [p, reason] of [
     [`${home}/.ssh, ${home}/.gnupg, ${home}/.aws, ${home}/.kube, ${home}/.config/op`, "Credentials (nono deny_credentials; only via mediated tools)"],
     [`${home}/Library/Keychains`, "macOS Keychains (only via mediated tools with keychain_access)"],
+    ["/tmp, /private/tmp, /var/folders", "Host temp directories (each project gets its own $TMPDIR)"],
     [`${home}/Library/Preferences, ${home}/.cache, ${home}/Library/Caches`, "Host preferences & shared caches"],
     ["Everything else under $HOME", "Default-deny outside granted directories"],
   ] as const) {
@@ -498,10 +560,11 @@ export function buildCommandPolicies(input: {
   const commands: Record<string, unknown> = {}
   const home = input.home ?? os.homedir()
   const root = realpathIfExists(input.root) ?? input.root
+  const tmpDir = projectTempDir(root)
   const runtimeReadDirs = expandExistingDirs(["/nix", "/opt/homebrew", "/usr/local", "$HOME/.nix-profile", "$HOME/.local/share/mise"], home)
 
   if (input.signing) {
-    const op = buildOnePasswordCommandPolicies(input.signing)
+    const op = buildOnePasswordCommandPolicies(input.signing, tmpDir)
     Object.assign(commands, (op as { commands: Record<string, unknown> }).commands)
   }
 
@@ -519,8 +582,8 @@ export function buildCommandPolicies(input: {
     if (executable === root || executable.startsWith(root + path.sep)) continue
 
     const preset = PRESET_BY_NAME.get(name)
-    const fsRead = [".", "/tmp", "$TMPDIR", ...runtimeReadDirs, ...(input.readDirs ?? []), ...expandExistingDirs(preset?.fsRead ?? [], home)]
-    const fsWrite = [".", "/tmp", "$TMPDIR", ...(input.writeDirs ?? []), ...expandExistingDirs(preset?.fsWrite ?? [], home)]
+    const fsRead = [".", tmpDir, ...runtimeReadDirs, ...(input.readDirs ?? []), ...expandExistingDirs(preset?.fsRead ?? [], home)]
+    const fsWrite = [".", tmpDir, ...(input.writeDirs ?? []), ...expandExistingDirs(preset?.fsWrite ?? [], home)]
     const sandbox: Record<string, unknown> = {
       fs_read: [...new Set(fsRead)],
       fs_write: [...new Set(fsWrite)],
@@ -534,7 +597,15 @@ export function buildCommandPolicies(input: {
     if (input.networkPolicy?.unknown === "allow") domains.add("*")
     sandbox.network = { allow_domain: [...domains] }
 
-    seatbeltRules ??= buildSeatbeltRules(root, resolveGitCommonDir(root))
+    if (!seatbeltRules) {
+      const gitCommonDir = resolveGitCommonDir(root)
+      seatbeltRules = buildSeatbeltRules(root, gitCommonDir, undefined, [
+        root,
+        ...(gitCommonDir ? [gitCommonDir] : []),
+        ...(input.readDirs ?? []),
+        ...(input.writeDirs ?? []),
+      ])
+    }
     sandbox.unsafe_macos_seatbelt_rules = seatbeltRules
 
     if (preset?.keychainAccess) sandbox.keychain_access = preset.keychainAccess
@@ -543,17 +614,13 @@ export function buildCommandPolicies(input: {
     const decision = mode === "allow" ? "allow" : mode === "ask" && input.approvalSocket ? "approve" : "deny"
     if (decision === "approve") needsApprovalBackend = true
 
-    commands[name] = {
-      executable,
-      from: {
-        session: {
-          sandbox,
-          invocation_policy: {
-            default: decision,
-          },
-        },
-      },
+    // `deny` rules win over every default, so they also apply to allowed and approved tools.
+    const invocationPolicy: Record<string, unknown> = { default: decision }
+    if (decision !== "deny" && preset?.denyArgs?.length) {
+      invocationPolicy.deny = preset.denyArgs.map(({ prefix, contains, reason }) => ({ argv: { ...(prefix && { prefix }), ...(contains && { contains }) }, reason }))
     }
+
+    commands[name] = { executable, from: { session: { sandbox, invocation_policy: invocationPolicy } } }
   }
 
   if (!Object.keys(commands).length) return undefined
@@ -573,26 +640,35 @@ export function writeRuntimeProfile(
   gitCommonDir: string | null,
   network: Record<string, unknown>,
   commandPolicies?: Record<string, unknown>,
-  extraDirs?: { readDirs?: string[]; writeDirs?: string[] },
+  extraDirs?: { readDirs?: string[]; writeDirs?: string[]; rootAccess?: "readwrite" | "none" },
 ): string {
   const dir = profileDir()
+  const tmpDir = projectTempDir(root)
   const extraRead = (extraDirs?.readDirs ?? []).filter((p) => !UNSAFE_PATH.test(p))
   const extraWrite = (extraDirs?.writeDirs ?? []).filter((p) => !UNSAFE_PATH.test(p))
+  const granted = [
+    ...(extraDirs?.rootAccess === "none" ? [] : [root]),
+    ...(gitCommonDir ? [gitCommonDir] : []),
+    ...extraRead,
+    ...extraWrite,
+  ]
   const filesystem: Record<string, unknown> = {
     read: [...new Set(["$HOME/.config/git", packageRoot, ...extraRead])],
     read_file: ["$HOME/.gitconfig.local"],
+    // `system_write_macos` is excluded below: it would grant every macOS temp directory. Only `/dev` and the project's own `$TMPDIR` are needed.
+    allow: [...new Set(["/dev", tmpDir, ...extraWrite])],
   }
-  if (extraWrite.length) filesystem.allow = [...new Set(extraWrite)]
   const profile: Record<string, unknown> = {
     extends: "default",
     meta: { name: "corral-runtime", description: "Corral per-root runtime sandbox profile" },
     groups: {
       include: ["node_runtime", "mise_manager", "nix_runtime", "git_config", "homebrew_macos"],
+      exclude: ["system_write_macos"],
     },
     filesystem,
     workdir: { access: "none" },
     network,
-    unsafe_macos_seatbelt_rules: buildSeatbeltRules(root, gitCommonDir, dir),
+    unsafe_macos_seatbelt_rules: buildSeatbeltRules(root, gitCommonDir, dir, granted),
   }
   if (commandPolicies) profile.command_policies = commandPolicies
   const json = JSON.stringify(profile, null, 2)
@@ -643,6 +719,8 @@ export interface NonoCommand {
   args: string[]
   profilePath: string
   root: string
+  /** The `TMPDIR` to give the sandboxed process: the only temp directory it can use. */
+  tmpDir: string
 }
 
 /** Appends a git config override via GIT_CONFIG_COUNT/KEY_n/VALUE_n without clobbering existing entries. */
@@ -678,14 +756,17 @@ export function buildNonoCommand(input: {
   const bin = findNono(options)
   const root = validateRoot(input.root, options)
   const gitCommonDir = input.rootAccess === "none" ? null : resolveGitCommonDir(root)
+  const tmpDir = projectTempDir(root)
   const profilePath = writeRuntimeProfile(root, gitCommonDir, input.network, input.commandPolicies, {
     readDirs: input.readDirs,
     writeDirs: input.writeDirs,
+    rootAccess: input.rootAccess,
   })
   return {
     bin,
     profilePath,
     root,
+    tmpDir,
     args: [
       "run",
       "--silent",

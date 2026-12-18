@@ -76,7 +76,7 @@ export class HelperClient {
     this.starting ??= Promise.resolve().then(() => {
       const { runtime, nono } = precomputed ?? this.buildCommand()
       // Secrets stay out of the helper; BUN_BE_BUN is the one thing the runtime needs.
-      const env = { ...scrubEnv(process.env), ...runtime.env }
+      const env = { ...scrubEnv(process.env), ...runtime.env, TMPDIR: nono.tmpDir }
       const child = spawn(nono.bin, nono.args, { cwd: nono.root, env, stdio: ["pipe", "pipe", "pipe"] })
       const running: Running = { child, pending: new Map(), stderr: "", profilePath: nono.profilePath }
 

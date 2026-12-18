@@ -64,7 +64,7 @@ export function runMcpWrap(args: string[]): void {
       binArgs = nono.args
       cwd = resolveCwd(nono.root, env.CORRAL_MCP_CWD)
       // Only variables the MCP config sets itself may be secret-looking; anything else inherited from the host is dropped.
-      childEnv = scrubEnv(env, (env.CORRAL_MCP_KEEP_ENV ?? "").split(",").filter(Boolean))
+      childEnv = { ...scrubEnv(env, (env.CORRAL_MCP_KEEP_ENV ?? "").split(",").filter(Boolean)), TMPDIR: nono.tmpDir }
     }
   } catch (error) {
     fail(`refused to start MCP server${name ? ` "${name}"` : ""}: ${(error as Error).message}`)

@@ -12,6 +12,7 @@ import {
   CorralError,
   detectOnePasswordSigning,
   packageRoot,
+  projectTempDir,
   readSmallRegularFile,
   resolveGitCommonDir,
   scrubEnv,
@@ -380,11 +381,10 @@ describe("1Password commit signing", () => {
 
   test("generated profile with 1Password command policy validates with nono", () => {
     const dir = scratch()
-    const commandPolicies = buildOnePasswordCommandPolicies({
-      executable: "/bin/sh",
-      socket: "/tmp/corral-fake-agent.sock",
-      readFiles: ["/etc/hosts"],
-    })
+    const commandPolicies = buildOnePasswordCommandPolicies(
+      { executable: "/bin/sh", socket: "/tmp/corral-fake-agent.sock", readFiles: ["/etc/hosts"] },
+      projectTempDir(dir),
+    )
     const command = buildNonoCommand({ root: dir, command: "/bin/sh", args: ["-c", "true"], network, commandPolicies })
     const result = spawnSync(command.bin, ["profile", "validate", command.profilePath], { encoding: "utf8" })
     expect(result.status).toBe(0)
@@ -414,5 +414,122 @@ describe("1Password commit signing", () => {
       GIT_CONFIG_KEY_1: "gpg.ssh.program",
       GIT_CONFIG_VALUE_1: "op-ssh-sign",
     })
+  })
+})
+
+describe("per-project TMPDIR", () => {
+  test("each root gets its own private directory under the state directory", () => {
+    const a = scratch()
+    const b = scratch()
+    const dirA = projectTempDir(a)
+    expect(projectTempDir(a)).toBe(dirA)
+    expect(projectTempDir(b)).not.toBe(dirA)
+    expect(dirA.startsWith(path.join(fs.realpathSync(stateDir()), "tmp") + path.sep)).toBe(true)
+    for (const dir of [dirA, path.dirname(dirA)]) expect(fs.statSync(dir).mode & 0o777).toBe(0o700)
+  })
+
+  test("refuses a directory that is not private", () => {
+    const root = scratch()
+    const dir = projectTempDir(root)
+    fs.chmodSync(dir, 0o755)
+    try {
+      expect(() => projectTempDir(root)).toThrow(/private directory/)
+    } finally {
+      fs.chmodSync(dir, 0o700)
+    }
+  })
+
+  const probe = (root: string, script: string) => {
+    const command = buildNonoCommand({ root, command: "/bin/sh", args: ["-c", script], network })
+    return spawnSync(command.bin, command.args, { cwd: root, encoding: "utf8", env: { ...scrubEnv(process.env), TMPDIR: command.tmpDir } })
+  }
+
+  test("a sandboxed process can use only its own TMPDIR, even when the project lives under the host temp directory", () => {
+    const root = scratch()
+    const secrets = [path.join(os.tmpdir(), `corral-probe-${process.pid}`), "/tmp/corral-probe-" + process.pid]
+    for (const secret of secrets) fs.writeFileSync(secret, "secret")
+    try {
+      expect(root.startsWith("/private/var/folders/")).toBe(true)
+      const result = probe(
+        root,
+        `echo ok > "$TMPDIR/x" && echo ok > ./inside && cat ./inside > /dev/null && echo hi > /dev/null && echo start;
+         for f in /tmp/x /private/tmp/x /private/var/folders/x; do ( echo a > $f ) 2>&1 | grep -c 'Operation not permitted'; done;
+         for f in ${secrets.join(" ")}; do ( cat $f ) 2>&1 | grep -c 'Operation not permitted'; done`,
+      )
+      expect(result.stdout.split("\n").filter(Boolean)).toEqual(["start", "1", "1", "1", "1", "1"])
+      expect(fs.readFileSync(path.join(projectTempDir(root), "x"), "utf8")).toBe("ok\n")
+      expect(fs.readFileSync(path.join(root, "inside"), "utf8")).toBe("ok\n")
+    } finally {
+      for (const secret of secrets) fs.rmSync(secret, { force: true })
+    }
+  })
+
+  test("a project under another project's TMPDIR is not reachable", () => {
+    const a = scratch()
+    const b = scratch()
+    fs.writeFileSync(path.join(projectTempDir(b), "note"), "b's temp file")
+    const result = probe(a, `cat ${path.join(projectTempDir(b), "note")}`)
+    expect(result.stderr).toContain("Operation not permitted")
+  })
+
+  test("the state directory stays read-only around the TMPDIR", () => {
+    const root = scratch()
+    const result = probe(root, `echo x > ${path.join(stateDir(), "probe")} || echo denied; echo x > ${path.join(path.dirname(projectTempDir(root)), "probe")} || echo denied`)
+    expect(result.stdout.match(/denied/g)?.length).toBe(2)
+  })
+
+  test("mediated tool sub-sandboxes use the project's TMPDIR instead of the host's", () => {
+    const root = scratch()
+    const commandPolicies = buildCommandPolicies({ root, tools: { sh: "allow" } }) as any
+    const sandbox = commandPolicies.commands.sh.from.session.sandbox
+    expect(sandbox.fs_write).toContain(projectTempDir(root))
+    for (const key of ["fs_read", "fs_write"]) expect(sandbox[key]).not.toContain("/tmp")
+    for (const key of ["fs_read", "fs_write"]) expect(sandbox[key]).not.toContain("$TMPDIR")
+    const op = buildOnePasswordCommandPolicies({ executable: "/bin/sh", socket: "/x.sock", readFiles: [] }, projectTempDir(root)) as any
+    expect(op.commands["op-ssh-sign"].from.session.sandbox.fs_write).toEqual([projectTempDir(root)])
+  })
+})
+
+describe("mediated tool argument denies", () => {
+  test("built-in presets deny credential export even when the tool is allowed or asked", () => {
+    const dir = scratch()
+    const bin = scratch("corral-bin-")
+    const saved = process.env.PATH
+    for (const name of ["gh", "glab", "aws", "kubectl", "terraform"]) fs.writeFileSync(path.join(bin, name), "#!/bin/sh\n", { mode: 0o755 })
+    process.env.PATH = `${bin}${path.delimiter}${saved}`
+    try {
+      const policies = buildCommandPolicies({
+        root: dir,
+        tools: { gh: "allow", glab: "ask", aws: "allow", kubectl: "allow", terraform: "allow" },
+        approvalSocket: "/tmp/corral-fake-approval.sock",
+      }) as any
+      const deny = (name: string) => policies.commands[name].from.session.invocation_policy.deny
+      expect(policies.commands.gh.from.session.invocation_policy.default).toBe("allow")
+      expect(policies.commands.glab.from.session.invocation_policy.default).toBe("approve")
+      expect(deny("gh")).toContainEqual({ argv: { contains: ["auth", "token"] }, reason: expect.any(String) })
+      expect(deny("gh")).toContainEqual({ argv: { contains: ["--show-token"] }, reason: expect.any(String) })
+      expect(deny("glab")).toContainEqual({ argv: { contains: ["--show-token"] }, reason: expect.any(String) })
+      expect(deny("aws")).toContainEqual({ argv: { contains: ["configure", "export-credentials"] }, reason: expect.any(String) })
+      expect(deny("kubectl")).toContainEqual({ argv: { contains: ["config", "view"] }, reason: expect.any(String) })
+      expect(policies.commands.terraform.from.session.invocation_policy.deny).toBeUndefined()
+
+      const command = buildNonoCommand({ root: dir, command: "/bin/sh", network, commandPolicies: policies })
+      expect(spawnSync(command.bin, ["profile", "validate", command.profilePath], { encoding: "utf8" }).status).toBe(0)
+    } finally {
+      process.env.PATH = saved
+    }
+  })
+
+  test("a tool that is denied outright gets no extra rules", () => {
+    const bin = scratch("corral-bin-")
+    fs.writeFileSync(path.join(bin, "gh"), "#!/bin/sh\n", { mode: 0o755 })
+    const saved = process.env.PATH
+    process.env.PATH = `${bin}${path.delimiter}${saved}`
+    try {
+      const policies = buildCommandPolicies({ root: scratch(), tools: { gh: "deny" } }) as any
+      expect(policies.commands.gh.from.session.invocation_policy).toEqual({ default: "deny" })
+    } finally {
+      process.env.PATH = saved
+    }
   })
 })

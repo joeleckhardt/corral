@@ -218,7 +218,7 @@ export async function runSandboxedWebfetch(input: {
     rootAccess: "none",
     options: input.options,
   })
-  const env = { ...scrubEnv(process.env), ...runtime.env }
+  const env = { ...scrubEnv(process.env), ...runtime.env, TMPDIR: nono.tmpDir }
 
   const timeoutSecs = Math.min(
     Math.max(
