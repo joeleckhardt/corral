@@ -11,6 +11,7 @@ import {
   buildSeatbeltRules,
   CorralError,
   detectOnePasswordSigning,
+  globalGitConfigFiles,
   packageRoot,
   projectTempDir,
   readSmallRegularFile,
@@ -325,6 +326,31 @@ describe("buildCommandPolicies", () => {
     const commandPolicies = buildCommandPolicies({ root: dir, tools: { sh: "allow" } })
     const command = buildNonoCommand({ root: dir, command: "/bin/sh", network, commandPolicies })
     expect(spawnSync(command.bin, ["profile", "validate", command.profilePath], { encoding: "utf8" }).status).toBe(0)
+  })
+
+  test("a mediated tool can run system binaries and git, with the project's TMPDIR", () => {
+    const dir = scratch()
+    sh(dir, "git init -q .")
+    const commandPolicies = buildCommandPolicies({ root: dir, tools: { sh: "allow" } })
+    const command = buildNonoCommand({ root: dir, command: "/bin/sh", args: ["-c", `sh -c 'test -x /usr/bin/security && git rev-parse --git-dir && echo "$TMPDIR"'`], network, commandPolicies })
+    const result = spawnSync(command.bin, command.args, { cwd: dir, encoding: "utf8", env: { ...scrubEnv(process.env), TMPDIR: command.tmpDir } })
+    expect(result.stdout.trim().split("\n")).toEqual([".git", projectTempDir(dir)])
+  })
+})
+
+describe("globalGitConfigFiles", () => {
+  test("follows includeIf targets that apply to the root", () => {
+    const home = scratch("corral-home-")
+    const work = path.join(home, "work")
+    const repo = path.join(work, "repo")
+    fs.mkdirSync(repo, { recursive: true })
+    sh(repo, "git init -q .")
+    fs.writeFileSync(path.join(work, ".gitconfig.work"), "[user]\n  name = Work\n")
+    fs.writeFileSync(path.join(home, ".gitconfig"), `[includeIf "gitdir:${work}/"]\n  path = ${path.join(work, ".gitconfig.work")}\n`)
+    const files = globalGitConfigFiles(repo, home)
+    expect(files).toContain(path.join(home, ".gitconfig"))
+    expect(files).toContain(path.join(work, ".gitconfig.work"))
+    expect(globalGitConfigFiles(home, home)).toEqual([path.join(home, ".gitconfig")])
   })
 })
 

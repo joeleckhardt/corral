@@ -274,6 +274,28 @@ function readGlobalGitConfig(key: string): string | undefined {
   return value || undefined
 }
 
+/**
+ * The user's global git config files, including `include`/`includeIf` targets that apply to `root`
+ * (such as `includeIf "gitdir:~/Projects/work/"` pulling in a file next to the projects). Only the global scope is read,
+ * never the workspace's own config.
+ */
+export function globalGitConfigFiles(root: string, home = os.homedir()): string[] {
+  const result = spawnSync("git", ["config", "--global", "--includes", "--list", "--show-origin", "--name-only", "-z"], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 2000,
+    env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME },
+  })
+  if (result.status !== 0) return []
+  const files = new Set<string>()
+  // With -z each entry is `file:<path>\0<name>\0`.
+  const fields = result.stdout.split("\0")
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    if (fields[i].startsWith("file:")) for (const p of existingReadPaths(fields[i].slice(5), home)) files.add(p)
+  }
+  return [...files]
+}
+
 function isRegularExecutable(file: string): boolean {
   try {
     fs.accessSync(file, fs.constants.X_OK)
@@ -529,18 +551,40 @@ export function describeSandboxPaths(input: {
   return entries
 }
 
+/** Existing directories among `patterns`; a symlinked one is listed under both its own and its real path so lookups through the link work. */
 function expandExistingDirs(patterns: readonly string[], home = os.homedir()): string[] {
   const out: string[] = []
   for (const raw of patterns) {
     const resolved = raw.replace(/^\$HOME\b/, home)
     const real = realpathIfExists(resolved)
-    if (!real || UNSAFE_PATH.test(real)) continue
+    if (!real || UNSAFE_PATH.test(real) || UNSAFE_PATH.test(resolved)) continue
     try {
-      if (fs.statSync(real).isDirectory()) out.push(real)
-    } catch {}
+      if (!fs.statSync(real).isDirectory()) continue
+    } catch {
+      continue
+    }
+    if (resolved !== real) out.push(resolved)
+    out.push(real)
   }
   return [...new Set(out)]
 }
+
+// System binaries (`/usr/bin/security` for keychain lookups, `/usr/bin/git`) and the Nix/mise/Homebrew profiles tools find `git` and friends through.
+const MEDIATED_RUNTIME_DIRS = [
+  "/bin",
+  "/sbin",
+  "/usr/bin",
+  "/usr/sbin",
+  "/usr/libexec",
+  "/nix",
+  "/opt/homebrew",
+  "/usr/local",
+  "/run/current-system",
+  "/etc/profiles/per-user",
+  "$HOME/.nix-profile",
+  "$HOME/.local/state/nix/profiles",
+  "$HOME/.local/share/mise",
+]
 
 /**
  * Builds nono `command_policies` combining optional 1Password signing with configured CLI tool policies.
@@ -561,7 +605,9 @@ export function buildCommandPolicies(input: {
   const home = input.home ?? os.homedir()
   const root = realpathIfExists(input.root) ?? input.root
   const tmpDir = projectTempDir(root)
-  const runtimeReadDirs = expandExistingDirs(["/nix", "/opt/homebrew", "/usr/local", "$HOME/.nix-profile", "$HOME/.local/share/mise"], home)
+  const runtimeReadDirs = expandExistingDirs(MEDIATED_RUNTIME_DIRS, home)
+  // Tools such as glab run git, which fails outright on an unreadable config include.
+  const gitConfigFiles = globalGitConfigFiles(root, home)
 
   if (input.signing) {
     const op = buildOnePasswordCommandPolicies(input.signing, tmpDir)
@@ -588,6 +634,7 @@ export function buildCommandPolicies(input: {
       fs_read: [...new Set(fsRead)],
       fs_write: [...new Set(fsWrite)],
     }
+    if (gitConfigFiles.length) sandbox.fs_read_file = gitConfigFiles
 
     // Route mediated tool traffic through nono's proxy (never allow_all) so session deny_domain rules always apply.
     // Domains are derived from the user's network policy plus any preset-specific service domains.
@@ -609,7 +656,8 @@ export function buildCommandPolicies(input: {
     sandbox.unsafe_macos_seatbelt_rules = seatbeltRules
 
     if (preset?.keychainAccess) sandbox.keychain_access = preset.keychainAccess
-    if (preset?.allowEnv?.length) sandbox.environment = { allow_vars: ["*", ...preset.allowEnv] }
+    // nono does not pass `TMPDIR` on to a mediated command, which would leave it pointing at nothing (or the denied host temp dir).
+    sandbox.environment = { ...(preset?.allowEnv?.length && { allow_vars: ["*", ...preset.allowEnv] }), set_vars: { TMPDIR: tmpDir } }
 
     const decision = mode === "allow" ? "allow" : mode === "ask" && input.approvalSocket ? "approve" : "deny"
     if (decision === "approve") needsApprovalBackend = true
@@ -654,7 +702,7 @@ export function writeRuntimeProfile(
   ]
   const filesystem: Record<string, unknown> = {
     read: [...new Set(["$HOME/.config/git", packageRoot, ...extraRead])],
-    read_file: ["$HOME/.gitconfig.local"],
+    read_file: [...new Set(["$HOME/.gitconfig.local", ...globalGitConfigFiles(root)])],
     // `system_write_macos` is excluded below: it would grant every macOS temp directory. Only `/dev` and the project's own `$TMPDIR` are needed.
     allow: [...new Set(["/dev", tmpDir, ...extraWrite])],
   }
