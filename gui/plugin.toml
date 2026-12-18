@@ -41,8 +41,8 @@ keywords = "corral directories paths read write"
 [[settings_search]]
 id = "corral.tools"
 page = "corral"
-title = "CLI Tools"
-keywords = "corral cli tools aws glab gh kubectl terraform"
+title = "Tools & MCP"
+keywords = "corral cli tools aws glab gh kubectl terraform mcp execute websearch code mode"
 
 [[settings_search]]
 id = "corral.logs"

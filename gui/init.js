@@ -7,6 +7,8 @@ const { isConcreteHost, basename, formatCommand } = require("./util")
 const PRESETS = ["none", "minimal", "developer", "claude-code", "codex", "opencode", "enterprise"]
 const UNKNOWN = ["allow", "ask", "deny"]
 const TOOL_MODES = ["allow", "ask", "deny"]
+const MCP_MODES = ["sandbox", "host", "deny"]
+const BUILTIN_TOOLS = ["execute", "websearch"]
 const LOG_COUNT = 100
 const INHERIT_VALUE = "__inherit__"
 const DEFAULT_VALUE = "__default__"
@@ -14,10 +16,11 @@ const DEFAULT_VALUE = "__default__"
 /**
  * @typedef {"allow_once" | "allow_session" | "allow_project" | "always_allow" | "deny" | "deny_project" | "always_deny"} Decision
  * @typedef {"allow" | "ask" | "deny"} ToolMode
+ * @typedef {"sandbox" | "host" | "deny"} McpMode
  * @typedef {"network" | "filesystem" | "tools" | "logs"} TabId
  * @typedef {{
  *   id: string,
- *   kind?: "network" | "command",
+ *   kind?: "network" | "command" | "tool",
  *   root: string,
  *   host?: string,
  *   port?: number,
@@ -42,6 +45,9 @@ const DEFAULT_VALUE = "__default__"
  *   readDirs?: string[],
  *   writeDirs?: string[],
  *   tools?: Record<string, ToolMode>,
+ *   mcp?: Record<string, McpMode>,
+ *   execute?: ToolMode,
+ *   websearch?: ToolMode,
  * }} PolicyFields
  * @typedef {{
  *   root?: string,
@@ -51,9 +57,10 @@ const DEFAULT_VALUE = "__default__"
  *   merged: Required<PolicyFields>,
  *   toolPresets?: Array<{ name: string, description: string, installed: boolean }>,
  *   sandboxPaths?: Array<{ path: string, access: "readwrite" | "readonly" | "denied", reason: string }>,
+ *   mcpServers?: Array<{ name: string, type: "local" | "remote", url?: string }>,
  * }} PolicyResult
  * @typedef {{
- *   kind?: "network" | "command",
+ *   kind?: "network" | "command" | "tool",
  *   time: string,
  *   decision: string,
  *   host?: string,
@@ -82,7 +89,7 @@ function rpcError(res) {
  */
 function targetTab(target) {
   if (target === "corral.filesystem") return "filesystem"
-  if (target === "corral.tools") return "tools"
+  if (target === "corral.tools" || target === "corral.mcp" || target === "corral.builtin") return "tools"
   if (target === "corral.logs") return "logs"
   if (target === "corral.preset" || target === "corral.unknown" || target === "corral.localhost") return "network"
   return null
@@ -106,8 +113,10 @@ module.exports = plugin.defineWindow((ctx) => {
   let error = ""
   /** @type {ToolMode} */
   let customToolMode = "ask"
-  /** @type {"all" | "network" | "command"} */
+  /** @type {"all" | "network" | "command" | "tool"} */
   let logFilter = "all"
+  /** @type {McpMode} */
+  let customMcpMode = "sandbox"
   /** @type {string | undefined} */
   let lastTarget = undefined
   let loadedOnce = false
@@ -117,15 +126,17 @@ module.exports = plugin.defineWindow((ctx) => {
   const readDirEditor = ctx.CreateEditor("")
   const writeDirEditor = ctx.CreateEditor("")
   const customToolEditor = ctx.CreateEditor("")
+  const customMcpEditor = ctx.CreateEditor("")
 
   ctx.BindHotState(
-    () => ({ tab, selected, selectedInitialized, customToolMode, logFilter }),
+    () => ({ tab, selected, selectedInitialized, customToolMode, customMcpMode, logFilter }),
     (state) => {
       if (!state || typeof state !== "object") return
       if (state.tab) tab = state.tab
       if (typeof state.selected === "string") selected = state.selected
       if (typeof state.selectedInitialized === "boolean") selectedInitialized = state.selectedInitialized
       if (state.customToolMode) customToolMode = state.customToolMode
+      if (state.customMcpMode) customMcpMode = state.customMcpMode
       if (state.logFilter) logFilter = state.logFilter
     },
   )
@@ -230,6 +241,11 @@ module.exports = plugin.defineWindow((ctx) => {
    * @param {ToolMode | null} mode
    */
   const setTool = (name, mode) => update({ setTool: { name, mode } })
+  /**
+   * @param {string} name
+   * @param {McpMode | null} mode
+   */
+  const setMcp = (name, mode) => update({ setMcp: { name, mode } })
 
   /** @param {"read" | "write"} access */
   async function pickDir(access) {
@@ -305,6 +321,37 @@ module.exports = plugin.defineWindow((ctx) => {
 
   /**
    * @param {AskEvent} ask
+   * @returns {{ title: string, description: string, notify: string, subject: string }}
+   */
+  function askCopy(ask) {
+    const project = basename(ask.root)
+    if (ask.kind === "tool") {
+      const tool = ask.command || ""
+      return {
+        title: I18n.T("ask.toolTitle", { tool }),
+        description: I18n.T("ask.toolDescription", { tool, project, root: ask.root }),
+        notify: I18n.T("ask.toolNotify", { tool, project }),
+        subject: formatCommand(tool, ask.args),
+      }
+    }
+    if (ask.kind === "command") {
+      return {
+        title: I18n.T("ask.commandTitle"),
+        description: I18n.T("ask.commandDescription", { project, root: ask.root }),
+        notify: I18n.T("ask.commandNotify", { command: ask.command || "", project }),
+        subject: formatCommand(ask.command, ask.args),
+      }
+    }
+    return {
+      title: I18n.T("ask.title"),
+      description: I18n.T("ask.description", { project, root: ask.root }),
+      notify: I18n.T("ask.notify", { host: `${ask.host}:${ask.port}`, project }),
+      subject: `${ask.host}:${ask.port}`,
+    }
+  }
+
+  /**
+   * @param {AskEvent} ask
    * @param {string | undefined} directory
    * @param {string | undefined} serverId
    */
@@ -323,13 +370,11 @@ module.exports = plugin.defineWindow((ctx) => {
     asksById.set(ask.id, entry)
     askQueue.push(entry)
 
-    const isCommand = ask.kind === "command"
+    const copy = askCopy(ask)
     Notifications.Notify({
       id: ask.id,
-      title: I18n.T(isCommand ? "ask.commandTitle" : "ask.title"),
-      body: isCommand
-        ? I18n.T("ask.commandNotify", { command: ask.command || "", project: basename(ask.root) })
-        : I18n.T("ask.notify", { host: `${ask.host}:${ask.port}`, project: basename(ask.root) }),
+      title: copy.title,
+      body: copy.notify,
     })
 
     showNextAsk()
@@ -367,20 +412,13 @@ module.exports = plugin.defineWindow((ctx) => {
       const entry = activeAskId ? asksById.get(activeAskId) : undefined
       if (!entry) return null
       const { ask } = entry
-      const isCommand = ask.kind === "command"
-      const subject = isCommand ? formatCommand(ask.command, ask.args) : `${ask.host}:${ask.port}`
+      const copy = askCopy(ask)
 
       return view.Memo("ask-dialog", `${ask.id}:${entry.busy}:${askChanged.Version()}`, () =>
         ui.col({ w: "full", gap: 16, pb: 16 }, [
-          ui.dialogHeader({
-            title: I18n.T(isCommand ? "ask.commandTitle" : "ask.title"),
-            description: I18n.T(isCommand ? "ask.commandDescription" : "ask.description", {
-              project: basename(ask.root),
-              root: ask.root,
-            }),
-          }),
+          ui.dialogHeader({ title: copy.title, description: copy.description }),
           ui.box({ px: 16 }, [
-            ui.text(subject, { mono: true, weight: "semibold", wrap: true, selectable: true }),
+            ui.text(copy.subject, { mono: true, weight: "semibold", wrap: true, selectable: true }),
           ]),
           ui.row({ px: 16, gap: 8, wrap: true, justify: "end" }, [
             ui.button({
@@ -600,6 +638,154 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   /** @returns {UiNode} */
+  function renderBuiltinToolsView() {
+    const current = policy
+    const defaults = /** @type {Record<string, ToolMode>} */ ({ execute: "ask", websearch: "allow" })
+    /** @type {UiNode[]} */
+    const rows = BUILTIN_TOOLS.map((name) => {
+      const key = /** @type {"execute" | "websearch"} */ (name)
+      const globalMode = (current && (current.overrides[key] || current.config[key])) || defaults[name]
+      const value = !current
+        ? INHERIT_VALUE
+        : isProject()
+          ? (current.projectOverrides && current.projectOverrides[key]) || INHERIT_VALUE
+          : current.overrides[key] || current.config[key] || DEFAULT_VALUE
+      return ui.settingsRow(
+        {
+          key: `builtin:${name}`,
+          id: `corral.builtin.${name}`,
+          title: I18n.T(`builtin.${name}.title`),
+          description: I18n.T(`builtin.${name}.description`),
+        },
+        ui.select({
+          key: `select:builtin:${name}`,
+          label: I18n.T(`builtin.${name}.title`),
+          options: [
+            isProject()
+              ? { value: INHERIT_VALUE, label: I18n.T("scope.inherit", { value: I18n.T(`tools.mode.${globalMode}`) }) }
+              : { value: DEFAULT_VALUE, label: I18n.T("builtin.default", { value: I18n.T(`tools.mode.${defaults[name]}`) }) },
+            ...TOOL_MODES.map((m) => ({ value: m, label: I18n.T(`tools.mode.${m}`) })),
+          ],
+          value,
+          onChange: (event) => {
+            if (!event.value) return
+            const mode = event.value === INHERIT_VALUE || event.value === DEFAULT_VALUE ? null : event.value
+            void update({ [key]: mode })
+          },
+        }),
+      )
+    })
+    return ui.settingsList({ title: I18n.T("builtin.title") }, rows)
+  }
+
+  /** @returns {UiNode} */
+  function renderMcpView() {
+    const current = policy
+    /** @type {Map<string, { type?: string, url?: string }>} */
+    const known = new Map()
+    for (const server of (current && current.mcpServers) || []) known.set(server.name, server)
+    /** @type {Set<string>} */
+    const names = new Set(known.keys())
+    if (current) {
+      for (const source of [current.config.mcp, current.overrides.mcp, current.projectOverrides && current.projectOverrides.mcp]) {
+        for (const k of Object.keys(source || {})) names.add(k)
+      }
+    }
+
+    /** @param {string} name */
+    const globalModeOf = (name) =>
+      (current && ((current.overrides.mcp && current.overrides.mcp[name]) || (current.config.mcp && current.config.mcp[name]))) || "sandbox"
+
+    /** @param {string} name */
+    const valueOf = (name) => {
+      if (!current) return DEFAULT_VALUE
+      if (isProject()) return (current.projectOverrides && current.projectOverrides.mcp && current.projectOverrides.mcp[name]) || INHERIT_VALUE
+      return (current.overrides.mcp && current.overrides.mcp[name]) || (current.config.mcp && current.config.mcp[name]) || DEFAULT_VALUE
+    }
+
+    const addCustom = async () => {
+      const name = customMcpEditor.Text().trim()
+      if (!name) return
+      if (await setMcp(name, customMcpMode)) customMcpEditor.SetText("")
+    }
+
+    /** @type {UiNode[]} */
+    const rows = [
+      ui.settingsRow(
+        {
+          id: "corral.mcp",
+          title: I18n.T("mcp.addTitle"),
+          description: I18n.T("mcp.addDescription"),
+        },
+        ui.row({ gap: 8, align: "center", w: 340 }, [
+          ui.field({
+            editor: customMcpEditor,
+            placeholder: "github, my-mcp…",
+            label: I18n.T("mcp.addTitle"),
+            grow: 1,
+            dir: "ltr",
+            onSubmit: addCustom,
+          }),
+          ui.select({
+            key: "select:mcp:addMode",
+            label: I18n.T("tools.modeLabel"),
+            options: MCP_MODES.map((m) => ({ value: m, label: I18n.T(`mcp.mode.${m}`) })),
+            value: customMcpMode,
+            onChange: (event) => {
+              if (event.value) {
+                customMcpMode = /** @type {McpMode} */ (event.value)
+                changed.Fire()
+              }
+            },
+          }),
+          ui.button({ text: I18n.T("host.addButton"), onPress: addCustom }),
+        ]),
+      ),
+    ]
+
+    if (names.size === 0) {
+      rows.push(ui.settingsRow({ id: "corral.mcp.none", title: I18n.T("host.none") }))
+    } else {
+      for (const name of [...names].sort()) {
+        const server = known.get(name)
+        /** @type {string[]} */
+        const parts = []
+        if (server) parts.push(server.type === "remote" && server.url ? `${I18n.T("mcp.remote")} ${server.url}` : I18n.T(`mcp.${server.type}`))
+        else parts.push(I18n.T("mcp.notSeen"))
+        const tags = sourceTags(
+          Boolean(current && current.config.mcp && current.config.mcp[name]),
+          Boolean(current && current.overrides.mcp && current.overrides.mcp[name]),
+          Boolean(current && current.projectOverrides && current.projectOverrides.mcp && current.projectOverrides.mcp[name]),
+        )
+        if (tags) parts.push(tags)
+        rows.push(
+          ui.settingsRow(
+            { key: `mcp:${name}`, id: `corral.mcp.${name}`, title: name, description: parts.join(" · ") },
+            ui.select({
+              key: `select:mcp:${name}`,
+              label: name,
+              options: [
+                isProject()
+                  ? { value: INHERIT_VALUE, label: I18n.T("scope.inherit", { value: I18n.T(`mcp.mode.${globalModeOf(name)}`) }) }
+                  : { value: DEFAULT_VALUE, label: I18n.T("mcp.mode.default") },
+                ...MCP_MODES.map((m) => ({ value: m, label: I18n.T(`mcp.mode.${m}`) })),
+              ],
+              value: valueOf(name),
+              onChange: (event) => {
+                if (!event.value) return
+                const mode = event.value === INHERIT_VALUE || event.value === DEFAULT_VALUE ? null : /** @type {McpMode} */ (event.value)
+                void setMcp(name, mode)
+              },
+            }),
+          ),
+        )
+      }
+    }
+
+    return ui.settingsList({ title: I18n.T("mcp.title") }, rows)
+  }
+
+  /** @returns {UiNode} */
   function renderToolsView() {
     const current = policy
     const presets = (current && current.toolPresets) || []
@@ -665,6 +851,7 @@ module.exports = plugin.defineWindow((ctx) => {
             onSubmit: addCustom,
           }),
           ui.select({
+            key: "select:tools:addMode",
             label: I18n.T("tools.modeLabel"),
             options: TOOL_MODES.map((m) => ({ value: m, label: I18n.T(`tools.mode.${m}`) })),
             value: customToolMode,
@@ -728,6 +915,7 @@ module.exports = plugin.defineWindow((ctx) => {
               description: parts.length ? parts.join(" · ") : undefined,
             },
             ui.select({
+              key: `select:tool:${name}`,
               label: name,
               options: optionsOf(name),
               value: valueOf(name),
@@ -761,16 +949,18 @@ module.exports = plugin.defineWindow((ctx) => {
           description: I18n.T("log.filterDescription"),
         },
         ui.select({
+          key: "select:logs:filter",
           label: I18n.T("log.filterTitle"),
           options: [
             { value: "all", label: I18n.T("log.filterAll") },
             { value: "network", label: I18n.T("log.filterNetwork") },
             { value: "command", label: I18n.T("log.filterCommand") },
+            { value: "tool", label: I18n.T("log.filterTool") },
           ],
           value: logFilter,
           onChange: (event) => {
             if (event.value) {
-              logFilter = /** @type {"all" | "network" | "command"} */ (event.value)
+              logFilter = /** @type {"all" | "network" | "command" | "tool"} */ (event.value)
               changed.Fire()
             }
           },
@@ -783,14 +973,23 @@ module.exports = plugin.defineWindow((ctx) => {
     } else {
       filtered.forEach((entry, index) => {
         const isCmd = entry.kind === "command"
-        const title = isCmd ? formatCommand(entry.command, entry.args) : `${entry.host}:${entry.port}`
+        const isTool = entry.kind === "tool"
+        const title = isCmd || isTool ? formatCommand(entry.command, entry.args) : `${entry.host}:${entry.port}`
         const ms = Date.parse(entry.time)
         const when = Number.isFinite(ms) ? I18n.Date(ms, "dateTime") : entry.time
         const description = `${when} · ${entry.decision} · ${basename(entry.root)}`
 
         /** @type {UiNode | undefined} */
         let control = undefined
-        if (!isCmd && entry.host && isConcreteHost(entry.host)) {
+        if (isTool) {
+          const tool = entry.command === "execute" || entry.command === "websearch" ? entry.command : undefined
+          if (tool) {
+            control = ui.row({ gap: 8 }, [
+              ui.button({ text: I18n.T("log.allow"), size: "small", onPress: () => update({ [tool]: "allow" }) }),
+              ui.button({ text: I18n.T("log.deny"), size: "small", onPress: () => update({ [tool]: "deny" }) }),
+            ])
+          }
+        } else if (!isCmd && entry.host && isConcreteHost(entry.host)) {
           const targetHost = entry.host
           control = ui.row({ gap: 8 }, [
             ui.button({ text: I18n.T("log.allow"), size: "small", onPress: () => addHost("allow", targetHost) }),
@@ -840,7 +1039,7 @@ module.exports = plugin.defineWindow((ctx) => {
       { id: "corral.unknown", title: I18n.T("unknown.title") },
       { id: "corral.localhost", title: I18n.T("localhost.title") },
       { id: "corral.filesystem", title: I18n.T("tab.filesystem"), keywords: "directories paths read write" },
-      { id: "corral.tools", title: I18n.T("tab.tools"), keywords: "cli tools aws glab gh kubectl terraform" },
+      { id: "corral.tools", title: I18n.T("tab.tools"), keywords: "cli tools aws glab gh kubectl terraform mcp execute websearch code mode" },
       { id: "corral.logs", title: I18n.T("tab.logs"), keywords: "access log decisions history" },
     ],
     renderActions: (view) =>
@@ -878,6 +1077,7 @@ module.exports = plugin.defineWindow((ctx) => {
         readDirEditor.Version(),
         writeDirEditor.Version(),
         customToolEditor.Version(),
+        customMcpEditor.Version(),
       ].join(":")
 
       return view.Memo("settings", memoVersion, () => {
@@ -922,6 +1122,7 @@ module.exports = plugin.defineWindow((ctx) => {
                       : I18n.T("scope.globalDescription"),
                 },
                 ui.select({
+                  key: "select:scope",
                   label: I18n.T("scope.title"),
                   options: [
                     { value: "global", label: I18n.T("scope.global") },
@@ -972,6 +1173,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     description: I18n.T("preset.description"),
                   },
                   ui.select({
+                    key: "select:network:preset",
                     label: I18n.T("preset.title"),
                     options: [
                       ...(isProject() ? [{ value: INHERIT_VALUE, label: I18n.T("scope.inherit", { value: globalPreset }) }] : []),
@@ -991,6 +1193,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     description: I18n.T("unknown.description"),
                   },
                   ui.select({
+                    key: "select:network:unknown",
                     label: I18n.T("unknown.title"),
                     options: [
                       ...(isProject()
@@ -1013,6 +1216,7 @@ module.exports = plugin.defineWindow((ctx) => {
                   },
                   isProject()
                     ? ui.select({
+                        key: "select:network:localhost",
                         label: I18n.T("localhost.title"),
                         options: [
                           {
@@ -1061,6 +1265,8 @@ module.exports = plugin.defineWindow((ctx) => {
               ),
             )
           } else if (tab === "tools") {
+            sections.push(renderBuiltinToolsView())
+            sections.push(renderMcpView())
             sections.push(renderToolsView())
           } else if (tab === "logs") {
             sections.push(renderLogsView())
