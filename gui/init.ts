@@ -8,7 +8,6 @@ const TOOL_MODES = ["allow", "ask", "deny"] as const
 const MCP_MODES = ["sandbox", "host", "deny"] as const
 const BUILTIN_TOOLS = ["execute", "websearch"] as const
 const LOG_COUNT = 100
-const INHERIT_VALUE = "__inherit__"
 const DEFAULT_VALUE = "__default__"
 
 type Decision = "allow_once" | "allow_session" | "allow_project" | "always_allow" | "deny" | "deny_project" | "always_deny"
@@ -563,6 +562,21 @@ export default plugin.defineWindow((ctx) => {
 
   // Settings page ---------------------------------------------------------------------------------
 
+  function withReset(control: UiNode, overridden: boolean, label: string, onReset: () => void): UiNode {
+    if (!overridden) return control
+    return ui.row({ gap: 6, align: "center" }, [
+      ui.iconButton({
+        icon: "outline-undo",
+        size: "small",
+        variant: "ghost-muted",
+        label,
+        help: label,
+        onPress: onReset,
+      }),
+      control,
+    ])
+  }
+
   function sourceTags(inConfig?: boolean, inGlobal?: boolean, inProject?: boolean): string | undefined {
     const tags: string[] = []
     if (inConfig) tags.push(I18n.T("host.fromConfig"))
@@ -724,11 +738,14 @@ export default plugin.defineWindow((ctx) => {
     const defaults: Record<(typeof BUILTIN_TOOLS)[number], ToolMode> = { execute: "ask", websearch: "allow" }
     const rows: UiNode[] = BUILTIN_TOOLS.map((key) => {
       const globalMode = (current && (current.overrides[key] || current.config[key])) || defaults[key]
-      const value = !current
-        ? INHERIT_VALUE
-        : isProject()
-          ? (current.projectOverrides && current.projectOverrides[key]) || INHERIT_VALUE
-          : current.overrides[key] || current.config[key] || DEFAULT_VALUE
+      const projectOverride = current?.projectOverrides?.[key]
+      const globalOverride = current?.overrides?.[key]
+      const effectiveMode = isProject() ? projectOverride || globalMode : globalMode
+      const overridden = isProject() ? projectOverride !== undefined : globalOverride !== undefined
+      const fallbackMode = isProject() ? globalMode : current?.config[key] || defaults[key]
+      const resetLabel = isProject()
+        ? I18n.T("scope.resetToGlobal", { value: I18n.T(`tools.mode.${fallbackMode}`) })
+        : I18n.T("scope.resetToDefault", { value: I18n.T(`tools.mode.${fallbackMode}`) })
       return ui.settingsRow(
         {
           key: `builtin:${key}`,
@@ -736,22 +753,22 @@ export default plugin.defineWindow((ctx) => {
           title: I18n.T(`builtin.${key}.title`),
           description: I18n.T(`builtin.${key}.description`),
         },
-        ui.select({
-          key: `select:builtin:${key}`,
-          label: I18n.T(`builtin.${key}.title`),
-          options: [
-            isProject()
-              ? { value: INHERIT_VALUE, label: I18n.T("scope.inherit", { value: I18n.T(`tools.mode.${globalMode}`) }) }
-              : { value: DEFAULT_VALUE, label: I18n.T("builtin.default", { value: I18n.T(`tools.mode.${defaults[key]}`) }) },
-            ...TOOL_MODES.map((m) => ({ value: m, label: I18n.T(`tools.mode.${m}`) })),
-          ],
-          value,
-          onChange: (event) => {
-            if (!event.value) return
-            const mode = event.value === INHERIT_VALUE || event.value === DEFAULT_VALUE ? null : event.value
-            void update({ [key]: mode })
-          },
-        }),
+        withReset(
+          ui.select({
+            key: `select:builtin:${key}`,
+            label: I18n.T(`builtin.${key}.title`),
+            options: TOOL_MODES.map((m) => ({ value: m, label: I18n.T(`tools.mode.${m}`) })),
+            value: effectiveMode,
+            onChange: (event) => {
+              if (!event.value) return
+              const next = event.value === fallbackMode ? null : event.value
+              void update({ [key]: next })
+            },
+          }),
+          overridden,
+          resetLabel,
+          () => void update({ [key]: null }),
+        ),
       )
     })
     return ui.settingsList({ title: I18n.T("builtin.title") }, rows)
@@ -770,12 +787,6 @@ export default plugin.defineWindow((ctx) => {
 
     const globalModeOf = (name: string): McpMode =>
       (current && ((current.overrides.mcp && current.overrides.mcp[name]) || (current.config.mcp && current.config.mcp[name]))) || "sandbox"
-
-    const valueOf = (name: string): string => {
-      if (!current) return DEFAULT_VALUE
-      if (isProject()) return (current.projectOverrides && current.projectOverrides.mcp && current.projectOverrides.mcp[name]) || INHERIT_VALUE
-      return (current.overrides.mcp && current.overrides.mcp[name]) || (current.config.mcp && current.config.mcp[name]) || DEFAULT_VALUE
-    }
 
     const addCustom = async () => {
       const name = customMcpEditor.Text().trim()
@@ -830,25 +841,34 @@ export default plugin.defineWindow((ctx) => {
           Boolean(current && current.projectOverrides && current.projectOverrides.mcp && current.projectOverrides.mcp[name]),
         )
         if (tags) parts.push(tags)
+        const globalMode = globalModeOf(name)
+        const projectOverride = current?.projectOverrides?.mcp?.[name]
+        const globalOverride = current?.overrides?.mcp?.[name]
+        const effectiveMode = isProject() ? projectOverride || globalMode : globalMode
+        const overridden = isProject() ? projectOverride !== undefined : globalOverride !== undefined
+        const fallbackMode = isProject() ? globalMode : current?.config.mcp?.[name] || "sandbox"
+        const resetLabel = isProject()
+          ? I18n.T("scope.resetToGlobal", { value: I18n.T(`mcp.mode.${fallbackMode}`) })
+          : I18n.T("scope.resetToDefault", { value: I18n.T(`mcp.mode.${fallbackMode}`) })
         rows.push(
           ui.settingsRow(
             { key: `mcp:${name}`, id: `corral.mcp.${name}`, title: name, description: parts.join(" · ") },
-            ui.select({
-              key: `select:mcp:${name}`,
-              label: name,
-              options: [
-                isProject()
-                  ? { value: INHERIT_VALUE, label: I18n.T("scope.inherit", { value: I18n.T(`mcp.mode.${globalModeOf(name)}`) }) }
-                  : { value: DEFAULT_VALUE, label: I18n.T("mcp.mode.default") },
-                ...MCP_MODES.map((m) => ({ value: m, label: I18n.T(`mcp.mode.${m}`) })),
-              ],
-              value: valueOf(name),
-              onChange: (event) => {
-                if (!event.value) return
-                const mode = event.value === INHERIT_VALUE || event.value === DEFAULT_VALUE ? null : (event.value as McpMode)
-                void setMcp(name, mode)
-              },
-            }),
+            withReset(
+              ui.select({
+                key: `select:mcp:${name}`,
+                label: name,
+                options: MCP_MODES.map((m) => ({ value: m, label: I18n.T(`mcp.mode.${m}`) })),
+                value: effectiveMode,
+                onChange: (event) => {
+                  if (!event.value) return
+                  const next = event.value === fallbackMode ? null : (event.value as McpMode)
+                  void setMcp(name, next)
+                },
+              }),
+              overridden,
+              resetLabel,
+              () => void setMcp(name, null),
+            ),
           ),
         )
       }
@@ -873,23 +893,6 @@ export default plugin.defineWindow((ctx) => {
 
     const globalModeOf = (name: string): ToolMode | undefined =>
       current?.overrides.tools?.[name] || current?.config.tools?.[name]
-
-    const valueOf = (name: string): string => {
-      if (!current) return DEFAULT_VALUE
-      if (isProject()) return (current.projectOverrides && current.projectOverrides.tools && current.projectOverrides.tools[name]) || INHERIT_VALUE
-      return (current.overrides.tools && current.overrides.tools[name]) || (current.config.tools && current.config.tools[name]) || DEFAULT_VALUE
-    }
-
-    const optionsOf = (name: string): UiSelectOption[] => {
-      const globalMode = globalModeOf(name)
-      const inheritedLabel = globalMode ? I18n.T(`tools.mode.${globalMode}`) : I18n.T("tools.mode.default")
-      return [
-        isProject()
-          ? { value: INHERIT_VALUE, label: I18n.T("scope.inherit", { value: inheritedLabel }) }
-          : { value: DEFAULT_VALUE, label: I18n.T("tools.mode.remove") },
-        ...TOOL_MODES.map((m) => ({ value: m, label: I18n.T(`tools.mode.${m}`) })),
-      ]
-    }
 
     const addCustom = async () => {
       const name = customToolEditor.Text().trim()
@@ -970,6 +973,20 @@ export default plugin.defineWindow((ctx) => {
         )
         if (tags) parts.push(tags)
         const title = preset && !preset.installed ? `${name} · ${I18n.T("tools.notInstalled")}` : name
+        const globalMode = globalModeOf(name)
+        const projectOverride = current?.projectOverrides?.tools?.[name]
+        const globalOverride = current?.overrides?.tools?.[name]
+        const effectiveValue = isProject() ? projectOverride || globalMode || DEFAULT_VALUE : globalMode || DEFAULT_VALUE
+        const overridden = isProject() ? projectOverride !== undefined : globalOverride !== undefined
+        const fallbackMode = isProject() ? globalMode : current?.config.tools?.[name]
+        const fallbackLabel = fallbackMode ? I18n.T(`tools.mode.${fallbackMode}`) : I18n.T("tools.mode.default")
+        const resetLabel = isProject()
+          ? I18n.T("scope.resetToGlobal", { value: fallbackLabel })
+          : I18n.T("scope.resetToDefault", { value: fallbackLabel })
+        const options: UiSelectOption[] = [
+          ...(effectiveValue === DEFAULT_VALUE ? [{ value: DEFAULT_VALUE, label: I18n.T("tools.mode.default") }] : []),
+          ...TOOL_MODES.map((m) => ({ value: m, label: I18n.T(`tools.mode.${m}`) })),
+        ]
         rows.push(
           ui.settingsRow(
             {
@@ -978,17 +995,22 @@ export default plugin.defineWindow((ctx) => {
               title,
               description: parts.length ? parts.join(" · ") : undefined,
             },
-            ui.select({
-              key: `select:tool:${name}`,
-              label: name,
-              options: optionsOf(name),
-              value: valueOf(name),
-              onChange: (event) => {
-                if (!event.value) return
-                const mode = event.value === INHERIT_VALUE || event.value === DEFAULT_VALUE ? null : (event.value as ToolMode)
-                void setTool(name, mode)
-              },
-            }),
+            withReset(
+              ui.select({
+                key: `select:tool:${name}`,
+                label: name,
+                options,
+                value: effectiveValue,
+                onChange: (event) => {
+                  if (!event.value) return
+                  const mode = event.value === DEFAULT_VALUE ? null : (event.value as ToolMode)
+                  void setTool(name, mode === fallbackMode ? null : mode)
+                },
+              }),
+              overridden,
+              resetLabel,
+              () => void setTool(name, null),
+            ),
           ),
         )
       }
@@ -1236,24 +1258,61 @@ export default plugin.defineWindow((ctx) => {
 
       return view.Memo("settings", memoVersion, () => {
         const sections: UiNode[] = [
-          ui.tabs({
-            key: "corral:tabs",
-            value: tab,
-            variant: "pill",
-            size: "small",
-            items: tabItems.map((item) => ({
-              id: item.id,
-              label: I18n.T(item.label),
-              icon: item.icon,
-              badge: item.id === "logs" && log.length > 0 ? String(log.length) : undefined,
-            })),
-            onChange: (event) => {
-              if (event.value) {
-                tab = event.value as TabId
-                changed.Fire()
-              }
+          ui.row(
+            {
+              key: "corral:tabs",
+              w: "full",
+              pad: 3,
+              gap: 3,
+              radius: 8,
+              fill: "surface-1",
+              border: "border-weak",
             },
-          }),
+            tabItems.map((item) => {
+              const active = tab === item.id
+              const badge = item.id === "logs" && log.length > 0 ? String(log.length) : undefined
+              return ui.box(
+                {
+                  key: `corral:tab:${item.id}`,
+                  grow: 1,
+                  shrink: true,
+                  h: 30,
+                  px: 10,
+                  radius: 6,
+                  align: "center",
+                  justify: "center",
+                  role: "tab",
+                  label: I18n.T(item.label),
+                  focusable: true,
+                  cursor: "pointer",
+                  fill: active ? "bg-base" : undefined,
+                  border: active ? "border-weak" : undefined,
+                  hover: active ? undefined : "surface-hover",
+                  press: "surface-press",
+                  onPress: () => {
+                    if (tab !== item.id) {
+                      tab = item.id
+                      changed.Fire()
+                    }
+                  },
+                },
+                [
+                  ui.row({ gap: 6, align: "center", justify: "center" }, [
+                    ui.icon(item.icon, {
+                      size: 14,
+                      color: active ? "icon-strong" : "icon-weak",
+                    }),
+                    ui.text(I18n.T(item.label), {
+                      size: 13,
+                      weight: active ? "medium" : "regular",
+                      color: active ? "text-strong" : "text-weak",
+                    }),
+                    ...(badge ? [ui.badge({ text: badge, variant: "subtle" })] : []),
+                  ]),
+                ],
+              )
+            }),
+          ),
         ]
 
         if (error) {
@@ -1267,32 +1326,24 @@ export default plugin.defineWindow((ctx) => {
         if (tab !== "logs") {
           const root = selectedRoot()
           sections.push(
-            ui.settingsList({ title: I18n.T("scope.sectionTitle") }, [
-              ui.settingsRow(
-                {
-                  id: "corral.scope",
-                  title: I18n.T("scope.title"),
-                  description:
-                    isProject() && root
-                      ? I18n.T("scope.projectDescription", { project: basename(root), root })
-                      : I18n.T("scope.globalDescription"),
+            ui.row({ gap: 8, align: "center", wrap: true }, [
+              ui.text(I18n.T("scope.applyingFor"), { color: "text-weak" }),
+              ui.select({
+                key: "select:scope",
+                label: I18n.T("scope.title"),
+                options: [
+                  { value: "global", label: I18n.T("scope.global") },
+                  ...availableRoots().map((dir) => ({ value: dir, label: I18n.T("scope.project", { project: basename(dir) }) })),
+                ],
+                value: selected,
+                onChange: (event) => {
+                  if (!event.value) return
+                  selected = event.value
+                  changed.Fire()
+                  task.spawn(() => refresh(selected === "global" ? undefined : selected))
                 },
-                ui.select({
-                  key: "select:scope",
-                  label: I18n.T("scope.title"),
-                  options: [
-                    { value: "global", label: I18n.T("scope.global") },
-                    ...availableRoots().map((dir) => ({ value: dir, label: I18n.T("scope.project", { project: basename(dir) }) })),
-                  ],
-                  value: selected,
-                  onChange: (event) => {
-                    if (!event.value) return
-                    selected = event.value
-                    changed.Fire()
-                    task.spawn(() => refresh(selected === "global" ? undefined : selected))
-                  },
-                }),
-              ),
+              }),
+              ...(isProject() && root ? [ui.text(root, { size: 12, color: "text-weaker", mono: true, dir: "ltr" })] : []),
             ]),
           )
         }
@@ -1307,17 +1358,21 @@ export default plugin.defineWindow((ctx) => {
               : current.config.localhost !== undefined
                 ? current.config.localhost
                 : true
-          const presetValue = isProject() ? (current.projectOverrides && current.projectOverrides.preset) || INHERIT_VALUE : globalPreset
-          const unknownValue = isProject() ? (current.projectOverrides && current.projectOverrides.unknown) || INHERIT_VALUE : globalUnknown
-          const localhostValue = isProject()
-            ? current.projectOverrides && current.projectOverrides.localhost !== undefined
-              ? current.projectOverrides.localhost
-                ? "on"
-                : "off"
-              : INHERIT_VALUE
-            : globalLocalhost
-              ? "on"
-              : "off"
+
+          const presetProject = current.projectOverrides?.preset
+          const presetEffective = isProject() ? presetProject || globalPreset : globalPreset
+          const presetOverridden = isProject() ? presetProject !== undefined : current.overrides.preset !== undefined
+          const presetFallback = isProject() ? globalPreset : current.config.preset || "developer"
+
+          const unknownProject = current.projectOverrides?.unknown
+          const unknownEffective = isProject() ? unknownProject || globalUnknown : globalUnknown
+          const unknownOverridden = isProject() ? unknownProject !== undefined : current.overrides.unknown !== undefined
+          const unknownFallback = isProject() ? globalUnknown : current.config.unknown || "allow"
+
+          const localhostProject = current.projectOverrides?.localhost
+          const localhostEffective = isProject() && localhostProject !== undefined ? localhostProject : globalLocalhost
+          const localhostOverridden = isProject() ? localhostProject !== undefined : current.overrides.localhost !== undefined
+          const localhostFallback = isProject() ? globalLocalhost : current.config.localhost !== undefined ? current.config.localhost : true
 
           if (tab === "network") {
             sections.push(
@@ -1328,19 +1383,23 @@ export default plugin.defineWindow((ctx) => {
                     title: I18n.T("preset.title"),
                     description: I18n.T("preset.description"),
                   },
-                  ui.select({
-                    key: "select:network:preset",
-                    label: I18n.T("preset.title"),
-                    options: [
-                      ...(isProject() ? [{ value: INHERIT_VALUE, label: I18n.T("scope.inherit", { value: globalPreset }) }] : []),
-                      ...PRESETS.map((value) => ({ value, label: value })),
-                    ],
-                    value: presetValue,
-                    onChange: (event) => {
-                      if (!event.value) return
-                      void update({ preset: event.value === INHERIT_VALUE ? null : event.value })
-                    },
-                  }),
+                  withReset(
+                    ui.select({
+                      key: "select:network:preset",
+                      label: I18n.T("preset.title"),
+                      options: PRESETS.map((value) => ({ value, label: value })),
+                      value: presetEffective,
+                      onChange: (event) => {
+                        if (!event.value) return
+                        void update({ preset: event.value === presetFallback ? null : event.value })
+                      },
+                    }),
+                    presetOverridden,
+                    isProject()
+                      ? I18n.T("scope.resetToGlobal", { value: presetFallback })
+                      : I18n.T("scope.resetToDefault", { value: presetFallback }),
+                    () => void update({ preset: null }),
+                  ),
                 ),
                 ui.settingsRow(
                   {
@@ -1348,21 +1407,23 @@ export default plugin.defineWindow((ctx) => {
                     title: I18n.T("unknown.title"),
                     description: I18n.T("unknown.description"),
                   },
-                  ui.select({
-                    key: "select:network:unknown",
-                    label: I18n.T("unknown.title"),
-                    options: [
-                      ...(isProject()
-                        ? [{ value: INHERIT_VALUE, label: I18n.T("scope.inherit", { value: I18n.T(`unknown.${globalUnknown}`) }) }]
-                        : []),
-                      ...UNKNOWN.map((value) => ({ value, label: I18n.T(`unknown.${value}`) })),
-                    ],
-                    value: unknownValue,
-                    onChange: (event) => {
-                      if (!event.value) return
-                      void update({ unknown: event.value === INHERIT_VALUE ? null : event.value })
-                    },
-                  }),
+                  withReset(
+                    ui.select({
+                      key: "select:network:unknown",
+                      label: I18n.T("unknown.title"),
+                      options: UNKNOWN.map((value) => ({ value, label: I18n.T(`unknown.${value}`) })),
+                      value: unknownEffective,
+                      onChange: (event) => {
+                        if (!event.value) return
+                        void update({ unknown: event.value === unknownFallback ? null : event.value })
+                      },
+                    }),
+                    unknownOverridden,
+                    isProject()
+                      ? I18n.T("scope.resetToGlobal", { value: I18n.T(`unknown.${unknownFallback}`) })
+                      : I18n.T("scope.resetToDefault", { value: I18n.T(`unknown.${unknownFallback}`) }),
+                    () => void update({ unknown: null }),
+                  ),
                 ),
                 ui.settingsRow(
                   {
@@ -1370,31 +1431,23 @@ export default plugin.defineWindow((ctx) => {
                     title: I18n.T("localhost.title"),
                     description: I18n.T("localhost.description"),
                   },
-                  isProject()
-                    ? ui.select({
-                        key: "select:network:localhost",
-                        label: I18n.T("localhost.title"),
-                        options: [
-                          {
-                            value: INHERIT_VALUE,
-                            label: I18n.T("scope.inherit", { value: I18n.T(globalLocalhost ? "localhost.on" : "localhost.off") }),
-                          },
-                          { value: "on", label: I18n.T("localhost.on") },
-                          { value: "off", label: I18n.T("localhost.off") },
-                        ],
-                        value: localhostValue,
-                        onChange: (event) => {
-                          if (!event.value) return
-                          void update({ localhost: event.value === INHERIT_VALUE ? null : event.value === "on" })
-                        },
-                      })
-                    : ui.switch({
-                        label: I18n.T("localhost.title"),
-                        checked: globalLocalhost,
-                        onChange: (event) => {
-                          if (typeof event.checked === "boolean") void update({ localhost: event.checked })
-                        },
-                      }),
+                  withReset(
+                    ui.switch({
+                      key: "switch:network:localhost",
+                      label: I18n.T("localhost.title"),
+                      checked: localhostEffective,
+                      onChange: (event) => {
+                        if (typeof event.checked === "boolean") {
+                          void update({ localhost: event.checked === localhostFallback ? null : event.checked })
+                        }
+                      },
+                    }),
+                    localhostOverridden,
+                    isProject()
+                      ? I18n.T("scope.resetToGlobal", { value: I18n.T(localhostFallback ? "localhost.on" : "localhost.off") })
+                      : I18n.T("scope.resetToDefault", { value: I18n.T(localhostFallback ? "localhost.on" : "localhost.off") }),
+                    () => void update({ localhost: null }),
+                  ),
                 ),
               ]),
             )
