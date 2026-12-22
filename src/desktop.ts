@@ -1,5 +1,13 @@
 import { randomBytes } from "node:crypto"
 import {
+  BUILTIN_CREDENTIAL_PRESETS,
+  deleteKeychainSecret,
+  hasKeychainSecret,
+  isValidCredentialName,
+  setKeychainSecret,
+} from "./credentials.ts"
+import {
+  addCredentialEndpoint,
   addDirEntries,
   addEntries,
   configFile,
@@ -15,11 +23,14 @@ import {
   readOverrides,
   readProjectOverrides,
   refusedBy,
+  setCredentialMode,
+  setCredentialOverride,
   setMcpOverride,
   setOverride,
   setToolOverride,
   type AskRequest,
   type AskResult,
+  type CredentialPolicy,
   type McpMode,
   type ToolMode,
 } from "./network.ts"
@@ -32,10 +43,14 @@ const MAX_LOG = 500
 type Emit = (name: "ask" | "settled", data: Record<string, unknown>) => Promise<void>
 
 interface Pending {
-  kind: "network" | "command" | "tool"
+  kind: "network" | "command" | "tool" | "endpoint"
   root: string
   host?: string
   command?: string
+  route?: string
+  method?: string
+  path?: string
+  upstream?: string
   expires: number
   settle(result: AskResult): void
 }
@@ -45,7 +60,7 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
   const pending = new Map<string, Pending>()
   let closed = false
 
-  const ask = ({ kind, root, host, port, command, args, signal }: AskRequest) =>
+  const ask = ({ kind, root, host, port, command, args, route, method, path: reqPath, upstream, signal }: AskRequest) =>
     new Promise<AskResult>((resolve) => {
       if (closed || signal?.aborted) return resolve(undefined)
       const id = randomBytes(8).toString("hex")
@@ -54,6 +69,10 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
         root,
         host,
         command,
+        route,
+        method,
+        path: reqPath,
+        upstream,
         expires: Date.now() + timeoutMs,
         settle: (result) => {
           if (!pending.delete(id)) return
@@ -73,6 +92,10 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
         ...(port !== undefined ? { port } : {}),
         ...(command !== undefined ? { command } : {}),
         ...(args !== undefined ? { args } : {}),
+        ...(route !== undefined ? { route } : {}),
+        ...(method !== undefined ? { method } : {}),
+        ...(reqPath !== undefined ? { path: reqPath } : {}),
+        ...(upstream !== undefined ? { upstream } : {}),
         expires: entry.expires,
       }
       emit("ask", { ...event }).catch(() => entry.settle(undefined))
@@ -89,7 +112,19 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
     const remembers = decision === "always_allow" || decision === "always_deny" || decision === "allow_project" || decision === "deny_project"
     const isDeny = decision === "deny" || decision === "deny_project" || decision === "always_deny"
     try {
-      if (entry.kind === "tool") {
+      if (entry.kind === "endpoint") {
+        const route = entry.route ?? ""
+        if (!isValidCredentialName(route)) throw new CorralError("invalid credential route")
+        const current = loadPolicy(entry.root).credentials[route]
+        if (!isDeny && (!current || current.mode === "off" || current.mode === "read")) {
+          throw new CorralError(`credential "${route}" does not allow writes under the current policy`)
+        }
+        const rule = entry.method && entry.path ? `${entry.method}:${entry.path}` : undefined
+        if (decision === "allow_project" && rule) addCredentialEndpoint(route, rule, entry.root)
+        if (decision === "always_allow" && rule) addCredentialEndpoint(route, rule)
+        if (decision === "deny_project") setCredentialMode(route, "read", entry.root)
+        if (decision === "always_deny") setCredentialMode(route, "read")
+      } else if (entry.kind === "tool") {
         const cmd = entry.command
         if (cmd !== "execute" && cmd !== "websearch") throw new CorralError("invalid tool")
         if (!isDeny && loadPolicy(entry.root)[cmd] === "deny") throw new CorralError(`${cmd} is denied by the current policy`)
@@ -139,6 +174,9 @@ export function createAsks(emit: Emit, timeoutMs = ASK_TIMEOUT_MS) {
 
 const snapshot = (root?: string, mcpServers: McpServerInfo[] = []): PolicyResult => {
   const merged = loadPolicy(root)
+  const allCredentialNames = [...new Set([...BUILTIN_CREDENTIAL_PRESETS.map((p) => p.name), ...Object.keys(merged.credentials)])]
+  const credentialKeychain: Record<string, boolean> = {}
+  for (const name of allCredentialNames) credentialKeychain[name] = hasKeychainSecret(name)
   return {
     ...(root ? { root, projectOverridesFile: projectOverridesFile(root) } : {}),
     configFile: configFile(),
@@ -152,6 +190,20 @@ const snapshot = (root?: string, mcpServers: McpServerInfo[] = []): PolicyResult
       description: preset.description,
       installed: Boolean(which(preset.name)),
     })),
+    credentialPresets: BUILTIN_CREDENTIAL_PRESETS.map((preset) => ({
+      name: preset.name,
+      label: preset.label,
+      description: preset.description,
+      upstream: preset.upstream,
+      envVar: preset.envVar,
+      header: preset.header ?? "Authorization",
+      ...(preset.format !== undefined ? { format: preset.format } : {}),
+      ...(preset.phantomFormat !== undefined ? { phantomFormat: preset.phantomFormat } : {}),
+      captureAvailable: Boolean(preset.captureCommand?.length && which(preset.captureCommand[0]!)),
+      ...(preset.captureCommand ? { captureCommand: [...preset.captureCommand] } : {}),
+      keychainStored: Boolean(credentialKeychain[preset.name]),
+    })),
+    credentialKeychain,
     sandboxPaths: describeSandboxPaths({ root, readDirs: merged.readDirs, writeDirs: merged.writeDirs }),
     mcpServers,
   }
@@ -179,7 +231,7 @@ export interface McpHooks {
 function update(input: unknown, defaultRoot?: string, mcp: McpHooks = {}) {
   const patch = record(input)
   for (const key of Object.keys(patch)) {
-    if (!["scope", "root", ...SCALARS, "add", "forget", "addDir", "forgetDir", "setTool", "setMcp"].includes(key)) {
+    if (!["scope", "root", ...SCALARS, "add", "forget", "addDir", "forgetDir", "setTool", "setMcp", "setCredential"].includes(key)) {
       throw new CorralError(`unknown key "${key}"`)
     }
   }
@@ -221,8 +273,16 @@ function update(input: unknown, defaultRoot?: string, mcp: McpHooks = {}) {
     }
     setMcpOverride(name, mode as McpMode | null, targetRoot)
   }
+  if (patch.setCredential !== undefined) {
+    const { name, policy } = record(patch.setCredential)
+    if (typeof name !== "string") throw new CorralError(`"setCredential.name" must be a string`)
+    if (policy !== null && (typeof policy !== "object" || Array.isArray(policy))) {
+      throw new CorralError(`"setCredential.policy" must be a credential policy object or null`)
+    }
+    setCredentialOverride(name, policy as CredentialPolicy | null, targetRoot)
+  }
   const addsDeny = patch.add !== undefined && record(patch.add).list === "deny"
-  if (addsDeny || ["setMcp", "forget", "localhost"].some((key) => patch[key] !== undefined)) mcp.changed?.()
+  if (addsDeny || ["setMcp", "setCredential", "forget", "localhost"].some((key) => patch[key] !== undefined)) mcp.changed?.()
   return snapshot(effectiveRoot, mcp.servers?.())
 }
 
@@ -264,5 +324,16 @@ export const createHandlers = (asks: Pick<ReturnType<typeof createAsks>, "answer
     const { id, decision } = record(input)
     if (typeof id !== "string" || !DECISIONS.includes(decision as Decision)) throw new CorralError("answer needs an id and a decision")
     return { ok: asks.answer(id, decision as Decision) }
+  }),
+  setCredentialSecret: guarded((input) => {
+    const { name, secret } = record(input)
+    if (typeof name !== "string" || typeof secret !== "string") throw new CorralError("setCredentialSecret needs name and secret")
+    setKeychainSecret(name, secret)
+    return { ok: true, stored: true }
+  }),
+  deleteCredentialSecret: guarded((input) => {
+    const { name } = record(input)
+    if (typeof name !== "string") throw new CorralError("deleteCredentialSecret needs name")
+    return { ok: true, removed: deleteKeychainSecret(name) }
   }),
 })

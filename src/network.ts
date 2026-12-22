@@ -4,9 +4,24 @@ import http from "node:http"
 import { isIP } from "node:net"
 import os from "node:os"
 import path from "node:path"
+import {
+  buildNonoCredentials,
+  CREDENTIAL_MODES,
+  isValidCredentialName,
+  isValidEnvVarName,
+  isValidHeaderName,
+  isValidPhantomFormat,
+  isValidUpstream,
+  parseEndpointRule,
+  type CredentialMode,
+  type CredentialPolicy,
+  type CredentialSource,
+} from "./credentials.ts"
 import { isConcreteHost } from "./host.ts"
 import { CorralError } from "./sandbox.ts"
 import { configDir, POLICY_NAME, stateDir } from "./xdg.ts"
+
+export type { CredentialMode, CredentialPolicy, CredentialSource }
 
 const PRESETS = ["none", "minimal", "developer", "claude-code", "codex", "opencode", "enterprise"]
 const UNKNOWN = ["allow", "ask", "deny"]
@@ -30,6 +45,8 @@ export interface Policy {
   tools: Record<string, ToolMode>
   /** Per MCP server name; servers not listed run `sandbox`ed. */
   mcp: Record<string, McpMode>
+  /** Proxy-injected API credentials (never store secret values here — only names, sources and endpoint rules). */
+  credentials: Record<string, CredentialPolicy>
   /** OpenCode's Code Mode `execute` tool. */
   execute: ToolMode
   websearch: ToolMode
@@ -215,6 +232,95 @@ function mcpEntries(file: string, value: unknown): Record<string, McpMode> {
   return out
 }
 
+function credentialSource(file: string, name: string, value: unknown): CredentialSource {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new CorralError(`${file}: credentials["${name}"].source must be an object`)
+  }
+  const raw = value as Record<string, unknown>
+  if (raw.type === "keychain") return { type: "keychain" }
+  if (raw.type === "op") {
+    if (typeof raw.ref !== "string" || !raw.ref.startsWith("op://") || raw.ref.length < 8) {
+      throw new CorralError(`${file}: credentials["${name}"].source.ref must be an op:// reference`)
+    }
+    return { type: "op", ref: raw.ref }
+  }
+  if (raw.type === "env") {
+    if (typeof raw.name !== "string" || !isValidEnvVarName(raw.name)) {
+      throw new CorralError(`${file}: credentials["${name}"].source.name must be a valid environment variable name`)
+    }
+    return { type: "env", name: raw.name }
+  }
+  if (raw.type === "command") {
+    if (!Array.isArray(raw.command) || raw.command.length === 0 || !raw.command.every((c) => typeof c === "string" && c.length > 0)) {
+      throw new CorralError(`${file}: credentials["${name}"].source.command must be a non-empty array of strings`)
+    }
+    return { type: "command", command: raw.command }
+  }
+  throw new CorralError(`${file}: credentials["${name}"].source.type must be keychain, op, env or command`)
+}
+
+function credentialEntries(file: string, value: unknown): Record<string, CredentialPolicy> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new CorralError(`${file}: "credentials" must be an object mapping service names to credential policies`)
+  }
+  const out: Record<string, CredentialPolicy> = {}
+  for (const [name, item] of Object.entries(value as Record<string, unknown>)) {
+    if (!isValidCredentialName(name)) throw new CorralError(`${file}: invalid credential name "${name}"`)
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new CorralError(`${file}: credentials["${name}"] must be an object`)
+    }
+    const raw = item as Record<string, unknown>
+    for (const key of Object.keys(raw)) {
+      if (!["mode", "source", "upstream", "envVar", "header", "format", "phantomFormat", "allowEndpoints"].includes(key)) {
+        throw new CorralError(`${file}: credentials["${name}"]: unknown key "${key}"`)
+      }
+    }
+    if (typeof raw.mode !== "string" || !(CREDENTIAL_MODES as readonly string[]).includes(raw.mode)) {
+      throw new CorralError(`${file}: credentials["${name}"].mode must be one of ${CREDENTIAL_MODES.join(", ")}`)
+    }
+    const entry: CredentialPolicy = { mode: raw.mode as CredentialMode }
+    if (raw.source !== undefined) entry.source = credentialSource(file, name, raw.source)
+    if (raw.upstream !== undefined) {
+      if (typeof raw.upstream !== "string" || !isValidUpstream(raw.upstream)) {
+        throw new CorralError(`${file}: credentials["${name}"].upstream must be an https:// URL (or http:// for localhost)`)
+      }
+      entry.upstream = raw.upstream
+    }
+    if (raw.envVar !== undefined) {
+      if (typeof raw.envVar !== "string" || !isValidEnvVarName(raw.envVar)) {
+        throw new CorralError(`${file}: credentials["${name}"].envVar must be an environment variable name`)
+      }
+      entry.envVar = raw.envVar
+    }
+    if (raw.header !== undefined) {
+      if (typeof raw.header !== "string" || !isValidHeaderName(raw.header)) {
+        throw new CorralError(`${file}: credentials["${name}"].header must be a valid HTTP header name`)
+      }
+      entry.header = raw.header
+    }
+    if (raw.format !== undefined) {
+      if (typeof raw.format !== "string" || !raw.format.includes("{}") || raw.format.length > 128) {
+        throw new CorralError(`${file}: credentials["${name}"].format must be a template containing "{}"`)
+      }
+      entry.format = raw.format
+    }
+    if (raw.phantomFormat !== undefined) {
+      if (typeof raw.phantomFormat !== "string" || !isValidPhantomFormat(raw.phantomFormat)) {
+        throw new CorralError(`${file}: credentials["${name}"].phantomFormat must look like "prefix_{}"`)
+      }
+      entry.phantomFormat = raw.phantomFormat
+    }
+    if (raw.allowEndpoints !== undefined) {
+      if (!Array.isArray(raw.allowEndpoints) || !raw.allowEndpoints.every((r) => typeof r === "string" && parseEndpointRule(r) !== null)) {
+        throw new CorralError(`${file}: credentials["${name}"].allowEndpoints must be an array of "METHOD:/path/pattern" rules`)
+      }
+      entry.allowEndpoints = raw.allowEndpoints
+    }
+    out[name] = entry
+  }
+  return out
+}
+
 function toolMode(file: string, key: string, value: unknown): ToolMode {
   if (typeof value !== "string" || !UNKNOWN.includes(value)) throw new CorralError(`${file}: "${key}" must be one of ${UNKNOWN.join(", ")}`)
   return value as ToolMode
@@ -226,7 +332,7 @@ function validate(file: string, value: unknown): Overrides {
   const raw = value as Record<string, unknown>
   const result: Overrides = {}
   for (const key of Object.keys(raw)) {
-    if (!["preset", "allow", "deny", "unknown", "localhost", "readDirs", "writeDirs", "tools", "mcp", "execute", "websearch"].includes(key)) {
+    if (!["preset", "allow", "deny", "unknown", "localhost", "readDirs", "writeDirs", "tools", "mcp", "credentials", "execute", "websearch"].includes(key)) {
       throw new CorralError(`${file}: unknown key "${key}"`)
     }
   }
@@ -248,6 +354,7 @@ function validate(file: string, value: unknown): Overrides {
   if (raw.writeDirs !== undefined) result.writeDirs = dirEntries(file, "writeDirs", raw.writeDirs)
   if (raw.tools !== undefined) result.tools = toolEntries(file, raw.tools)
   if (raw.mcp !== undefined) result.mcp = mcpEntries(file, raw.mcp)
+  if (raw.credentials !== undefined) result.credentials = credentialEntries(file, raw.credentials)
   if (raw.execute !== undefined) result.execute = toolMode(file, "execute", raw.execute)
   if (raw.websearch !== undefined) result.websearch = toolMode(file, "websearch", raw.websearch)
   return result
@@ -295,6 +402,28 @@ export const readConfig = () => readPolicyFile(configFile())
 export const readOverrides = () => readPolicyFile(overridesFile())
 export const readProjectOverrides = (root: string) => readPolicyFile(projectOverridesFile(root))
 
+function mergeCredentials(
+  ...maps: (Record<string, CredentialPolicy> | undefined)[]
+): Record<string, CredentialPolicy> {
+  const out: Record<string, CredentialPolicy> = {}
+  for (const map of maps) {
+    if (!map) continue
+    for (const [name, entry] of Object.entries(map)) {
+      const prev = out[name]
+      out[name] = prev
+        ? {
+            ...prev,
+            ...entry,
+            ...(prev.allowEndpoints || entry.allowEndpoints
+              ? { allowEndpoints: union(prev.allowEndpoints, entry.allowEndpoints) }
+              : {}),
+          }
+        : { ...entry }
+    }
+  }
+  return out
+}
+
 export function loadPolicy(root?: string): Policy {
   const config = readConfig()
   const overrides = readOverrides()
@@ -309,6 +438,7 @@ export function loadPolicy(root?: string): Policy {
     writeDirs: union(config.writeDirs, overrides.writeDirs, project.writeDirs),
     tools: { ...(config.tools ?? {}), ...(overrides.tools ?? {}), ...(project.tools ?? {}) },
     mcp: { ...(config.mcp ?? {}), ...(overrides.mcp ?? {}), ...(project.mcp ?? {}) },
+    credentials: mergeCredentials(config.credentials, overrides.credentials, project.credentials),
     execute: project.execute ?? overrides.execute ?? config.execute ?? "ask",
     websearch: project.websearch ?? overrides.websearch ?? config.websearch ?? "allow",
   }
@@ -316,8 +446,9 @@ export function loadPolicy(root?: string): Policy {
 
 /** The `network` section of a nono profile. Without an approval socket, unknown hosts are denied unless the policy allows them. */
 export function nonoNetwork(policy: Policy, socket?: string): Record<string, unknown> {
+  const creds = buildNonoCredentials(policy.credentials, socket)
   const allow = policy.unknown === "allow" && !socket ? [...policy.allow, "*"] : policy.allow
-  if (!socket && policy.preset === "none" && !allow.length) {
+  if (!socket && policy.preset === "none" && !allow.length && !creds.credentialNames.length) {
     // A deny list alone starts a proxy without a domain filter, and open_port alone starts none, so block explicitly.
     return policy.localhost ? { block: true, open_port: [0] } : { block: true }
   }
@@ -327,6 +458,10 @@ export function nonoNetwork(policy: Policy, socket?: string): Record<string, unk
   if (allow.length) network.allow_domain = allow
   if (deny.length) network.deny_domain = deny
   if (policy.localhost) network.open_port = [0]
+  if (creds.credentialNames.length) {
+    network.credentials = creds.credentialNames
+    network.custom_credentials = creds.customCredentials
+  }
   if (socket) {
     network.approval_backends = { corral: { type: "webhook", url: `unix://${socket}`, timeout_secs: TIMEOUT_SECS } }
     network.approval_defaults = { backend: "corral" }
@@ -336,12 +471,16 @@ export function nonoNetwork(policy: Policy, socket?: string): Record<string, unk
 
 export type AskResult = "allow_once" | "allow_session" | "deny" | undefined
 export interface AskRequest {
-  kind: "network" | "command" | "tool"
+  kind: "network" | "command" | "tool" | "endpoint"
   root: string
   host?: string
   port?: number
   command?: string
   args?: string[]
+  route?: string
+  method?: string
+  path?: string
+  upstream?: string
   /** Aborts when nono stopped waiting for the answer. */
   signal?: AbortSignal
 }
@@ -352,12 +491,16 @@ export interface ApprovalServer {
 }
 
 export function appendLog(entry: {
-  kind?: "network" | "command" | "tool"
+  kind?: "network" | "command" | "tool" | "endpoint"
   root: string
   host?: string
   port?: number
   command?: string
   args?: string[]
+  route?: string
+  method?: string
+  path?: string
+  upstream?: string
   decision: string
   mode: string
 }): void {
@@ -396,6 +539,33 @@ export async function startApprovalServer(input: { root: string; ask?: (request:
 
   const decide = async (request: any, signal: AbortSignal): Promise<string> => {
     const req = request?.request ?? {}
+    if (req.capability_type === "endpoint") {
+      const route = typeof req.credential_route === "string" ? req.credential_route : typeof req.route_id === "string" ? req.route_id : ""
+      const method = typeof req.method === "string" ? req.method.toUpperCase() : ""
+      const reqPath = typeof req.path === "string" ? req.path : ""
+      const upstream = typeof req.upstream === "string" ? req.upstream : ""
+      if (!route || !isValidCredentialName(route) || !method || !reqPath) return "deny"
+      let mode = "deny"
+      let decision = "deny"
+      try {
+        const policy = loadPolicy(input.root)
+        const configured = policy.credentials[route]
+        if (configured?.mode === "full") {
+          mode = "full"
+          decision = "allow_session"
+        } else if (configured?.mode === "ask-write") {
+          mode = "ask-write"
+          const answer = await input.ask?.({ kind: "endpoint", root: input.root, route, method, path: reqPath, upstream, signal })
+          decision = answer === "allow_once" ? "allow" : (answer ?? "deny")
+        } else {
+          mode = configured?.mode ?? "off"
+        }
+      } catch {}
+      try {
+        appendLog({ kind: "endpoint", root: input.root, route, method, path: reqPath, upstream, decision, mode })
+      } catch {}
+      return decision
+    }
     if (req.capability_type === "command" || typeof req.command === "string") {
       const command = req.command
       const args = Array.isArray(req.args) && req.args.every((item: unknown) => typeof item === "string") ? (req.args as string[]) : []
@@ -568,5 +738,44 @@ export function setMcpOverride(name: string, mode: McpMode | null, root?: string
     else next[name] = mode
     if (Object.keys(next).length) overrides.mcp = next
     else delete overrides.mcp
+  }, root)
+}
+
+export function setCredentialOverride(name: string, policy: CredentialPolicy | null, root?: string): void {
+  if (!isValidCredentialName(name)) throw new CorralError(`invalid credential name "${name}"`)
+  updateOverrides((overrides) => {
+    const next = { ...(overrides.credentials ?? {}) }
+    if (policy === null) delete next[name]
+    else next[name] = policy
+    if (Object.keys(next).length) overrides.credentials = next
+    else delete overrides.credentials
+  }, root)
+}
+
+export function setCredentialMode(name: string, mode: CredentialMode | null, root?: string): void {
+  if (!isValidCredentialName(name)) throw new CorralError(`invalid credential name "${name}"`)
+  if (mode !== null && !(CREDENTIAL_MODES as readonly string[]).includes(mode)) {
+    throw new CorralError(`credential mode must be one of ${CREDENTIAL_MODES.join(", ")}`)
+  }
+  updateOverrides((overrides) => {
+    const next = { ...(overrides.credentials ?? {}) }
+    if (mode === null) {
+      delete next[name]
+    } else {
+      next[name] = { ...(next[name] ?? {}), mode }
+    }
+    if (Object.keys(next).length) overrides.credentials = next
+    else delete overrides.credentials
+  }, root)
+}
+
+export function addCredentialEndpoint(name: string, rule: string, root?: string): void {
+  if (!isValidCredentialName(name)) throw new CorralError(`invalid credential name "${name}"`)
+  if (!parseEndpointRule(rule)) throw new CorralError(`invalid endpoint rule "${rule}" (expected METHOD:/path/pattern)`)
+  updateOverrides((overrides) => {
+    const next = { ...(overrides.credentials ?? {}) }
+    const current = next[name] ?? { mode: "read" as CredentialMode }
+    next[name] = { ...current, allowEndpoints: union(current.allowEndpoints, [rule.trim()]) }
+    overrides.credentials = next
   }, root)
 }

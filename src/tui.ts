@@ -26,6 +26,15 @@ function isConcreteHost(host: string): boolean {
 
 function askCopy(ask: AskEvent): { title: string; subject: string; notify: string } {
   const project = path.basename(ask.root) || ask.root
+  if (ask.kind === "endpoint") {
+    const route = ask.route ?? ""
+    const subject = `${ask.method ?? "REQUEST"} ${ask.upstream ? `${ask.upstream}${ask.path ?? ""}` : `${route}${ask.path ?? ""}`}`
+    return {
+      title: `Corral: allow ${route} write? (${project})`,
+      subject,
+      notify: `${project} wants to send ${ask.method ?? ""} ${ask.path ?? ""} to ${route}`,
+    }
+  }
   if (ask.kind === "tool") {
     const tool = ask.command ?? ""
     const subject = formatCommand(tool, ask.args)
@@ -53,7 +62,11 @@ function askCopy(ask: AskEvent): { title: string; subject: string; notify: strin
 
 function buildOptions(ask: AskEvent) {
   const subject = askCopy(ask).subject
-  const canRemember = ask.kind === "tool" || ask.kind === "command" || Boolean(ask.host && isConcreteHost(ask.host))
+  const canRemember =
+    ask.kind === "tool" ||
+    ask.kind === "command" ||
+    ask.kind === "endpoint" ||
+    Boolean(ask.host && isConcreteHost(ask.host))
   const sessionLabel = ask.kind === "tool" ? "Allow for this session" : "Allow for this command"
   return [
     { title: "Deny", value: "deny" as Decision, description: subject },

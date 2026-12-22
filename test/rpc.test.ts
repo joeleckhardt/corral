@@ -266,6 +266,7 @@ describe("rpc handlers", () => {
       writeDirs: [],
       tools: {},
       mcp: {},
+      credentials: {},
       execute: "ask",
       websearch: "allow",
     })

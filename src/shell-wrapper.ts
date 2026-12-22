@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
+import { buildNonoCredentials } from "./credentials.ts"
 import { loadPolicy, nonoNetwork } from "./network.ts"
 import {
   appendGitConfigEnv,
@@ -47,6 +48,7 @@ export function runShellWrap(args: string[]): void {
   let nono
   let cwd: string
   let signing
+  let keepEnv: string[] = []
   try {
     if (!env.CORRAL_ROOT) throw new CorralError("CORRAL_ROOT is not set; refusing to run unsandboxed")
     const policy = loadPolicy(env.CORRAL_ROOT)
@@ -60,6 +62,8 @@ export function runShellWrap(args: string[]): void {
       writeDirs: policy.writeDirs,
       networkPolicy: { allow: policy.allow, unknown: policy.unknown, localhost: policy.localhost },
     })
+    const creds = buildNonoCredentials(policy.credentials, env.CORRAL_APPROVAL_SOCKET)
+    keepEnv = creds.hostEnvVars
     nono = buildNonoCommand({
       root: env.CORRAL_ROOT,
       command: resolveRealShell(env.CORRAL_REAL_SHELL),
@@ -68,6 +72,7 @@ export function runShellWrap(args: string[]): void {
       writeDirs: policy.writeDirs,
       network: nonoNetwork(policy, env.CORRAL_APPROVAL_SOCKET),
       commandPolicies,
+      credentialCapture: creds.credentialCapture,
       options,
     })
     cwd = resolveCwd(nono.root, env.CORRAL_CWD ?? process.cwd())
@@ -75,7 +80,7 @@ export function runShellWrap(args: string[]): void {
     fail(`refused to sandbox this command: ${(error as Error).message}`)
   }
 
-  let childEnv: Record<string, string> = { ...scrubEnv(env), TMPDIR: nono.tmpDir }
+  let childEnv: Record<string, string> = { ...scrubEnv(env, keepEnv), TMPDIR: nono.tmpDir }
   // Point git at the shimmed `op-ssh-sign` on PATH instead of the absolute path in global git config.
   if (signing) childEnv = appendGitConfigEnv(childEnv, "gpg.ssh.program", "op-ssh-sign")
   const child = spawn(nono.bin, nono.args, { cwd, env: childEnv, stdio: "inherit" })

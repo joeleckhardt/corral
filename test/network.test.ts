@@ -62,6 +62,7 @@ const policy = (extra: Partial<Policy> = {}): Policy => ({
   writeDirs: [],
   tools: {},
   mcp: {},
+  credentials: {},
   execute: "ask",
   websearch: "allow",
   ...extra,

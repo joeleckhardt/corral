@@ -1,7 +1,16 @@
+import { spawnSync } from "node:child_process"
+import fs from "node:fs"
 import path from "node:path"
 import pkg from "../package.json" with { type: "json" }
+import {
+  BUILTIN_CREDENTIAL_PRESETS,
+  deleteKeychainSecret,
+  hasKeychainSecret,
+  setKeychainSecret,
+} from "./credentials.ts"
 import { runHelperServer } from "./helper.ts"
 import {
+  addCredentialEndpoint,
   addDirEntries,
   addEntries,
   configFile,
@@ -11,9 +20,11 @@ import {
   overridesFile,
   projectOverridesFile,
   readLog,
+  setCredentialMode,
   setMcpOverride,
   setOverride,
   setToolOverride,
+  type CredentialMode,
   type McpMode,
   type ToolMode,
 } from "./network.ts"
@@ -40,12 +51,32 @@ Usage:
   corral policy [--project [dir]] execute <allow|ask|deny|reset>
   corral policy [--project [dir]] websearch <allow|ask|deny|reset>
   corral policy [--project [dir]] mcp <name> <sandbox|host|deny|reset>
+  corral policy [--project [dir]] credential <name> <off|read|ask-write|full|reset>
+  corral policy [--project [dir]] credential <name> allow <METHOD:/path>
   corral policy log [n]                               the last n access decisions (default 50)
+  corral credential set <name>                        store a token in the macOS Keychain (reads from stdin or prompt)
+  corral credential remove <name>                     delete a token from the macOS Keychain
+  corral credential list                              list credential presets & configured services with Keychain status
   corral tmp clean [--project [dir]] [--all]          remove stale files from corral's per-project $TMPDIRs (--all removes all)
   corral version
 `
 
-const POLICY_SUBCOMMANDS = new Set(["show", "allow", "deny", "forget", "unknown", "preset", "localhost", "dir", "tool", "execute", "websearch", "mcp", "log"])
+const POLICY_SUBCOMMANDS = new Set([
+  "show",
+  "allow",
+  "deny",
+  "forget",
+  "unknown",
+  "preset",
+  "localhost",
+  "dir",
+  "tool",
+  "execute",
+  "websearch",
+  "mcp",
+  "credential",
+  "log",
+])
 
 function parseProjectFlag(argv: string[], stopWords: Set<string>): { project?: string; rest: string[] } {
   if (argv[0] !== "--project" && argv[0] !== "-p") return { rest: argv }
@@ -115,23 +146,81 @@ function policy(rawArgs: string[], cmd: string): void {
       if (!name || !mode) throw new CorralError(`${cmd} mcp needs <name> <sandbox|host|deny|reset>`)
       return setMcpOverride(name, mode === "reset" ? null : (mode as McpMode), project)
     }
+    case "credential": {
+      const [name, action, rule] = args
+      if (!name || !action) throw new CorralError(`${cmd} credential needs <name> <off|read|ask-write|full|reset> or <name> allow <METHOD:/path>`)
+      if (action === "allow") {
+        if (!rule) throw new CorralError(`${cmd} credential ${name} allow needs <METHOD:/path>`)
+        return addCredentialEndpoint(name, rule, project)
+      }
+      return setCredentialMode(name, action === "reset" ? null : (action as CredentialMode), project)
+    }
     case "log": {
       const count = Number(args[0] ?? 50)
       if (!Number.isInteger(count) || count < 1) throw new CorralError(`${cmd} log needs a positive count`)
       for (const line of readLog(count)) {
         const e = JSON.parse(line)
         const target =
-          e.kind === "tool"
-            ? `${e.command}${e.args?.length ? " " + e.args.join(" ") : ""}`
-            : e.kind === "command"
-              ? `${e.command}${e.args?.length > 1 ? " " + e.args.slice(1).join(" ") : ""}`
-              : `${e.host}:${e.port}`
+          e.kind === "endpoint"
+            ? `${e.method ?? ""} ${e.route ?? ""}${e.path ?? ""}`.trim()
+            : e.kind === "tool"
+              ? `${e.command}${e.args?.length ? " " + e.args.join(" ") : ""}`
+              : e.kind === "command"
+                ? `${e.command}${e.args?.length > 1 ? " " + e.args.slice(1).join(" ") : ""}`
+                : `${e.host}:${e.port}`
         console.log(`${e.time} ${e.decision} ${target} ${e.root}`)
       }
       return
     }
     default:
       throw new CorralError(`unknown ${cmd} command ${sub ?? ""}`)
+  }
+}
+
+function readSecretFromStdin(name: string): string {
+  if (!process.stdin.isTTY) {
+    return fs.readFileSync(0, "utf8").replace(/\r?\n$/, "")
+  }
+  process.stderr.write(`Token for ${name}: `)
+  const stty = spawnSync("/bin/stty", ["-echo"], { stdio: "inherit" })
+  try {
+    const buf = Buffer.alloc(4096)
+    const n = fs.readSync(0, buf, 0, buf.length, null)
+    process.stderr.write("\n")
+    return buf.subarray(0, n).toString("utf8").replace(/\r?\n$/, "")
+  } finally {
+    if (stty.status === 0) spawnSync("/bin/stty", ["echo"], { stdio: "inherit" })
+  }
+}
+
+function credential(rawArgs: string[]): void {
+  const [sub, name] = rawArgs
+  switch (sub) {
+    case "set": {
+      if (!name) throw new CorralError("credential set needs <name>")
+      const token = readSecretFromStdin(name)
+      setKeychainSecret(name, token)
+      console.log(`stored token for ${name} in macOS Keychain`)
+      return
+    }
+    case "remove": {
+      if (!name) throw new CorralError("credential remove needs <name>")
+      const removed = deleteKeychainSecret(name)
+      console.log(removed ? `removed token for ${name} from macOS Keychain` : `no token stored for ${name}`)
+      return
+    }
+    case "list": {
+      const current = loadPolicy()
+      const names = [...new Set([...BUILTIN_CREDENTIAL_PRESETS.map((p) => p.name), ...Object.keys(current.credentials)])]
+      for (const item of names) {
+        const mode = current.credentials[item]?.mode ?? "off"
+        const stored = hasKeychainSecret(item) ? "keychain:yes" : "keychain:no"
+        console.log(`${item}\t${mode}\t${stored}`)
+      }
+      return
+    }
+    default:
+      throw new CorralError(`unknown credential command ${sub ?? ""}`)
   }
 }
 
@@ -190,6 +279,9 @@ switch (command) {
   case "policy":
   case "net":
     runCli(() => policy(rest, command))
+    break
+  case "credential":
+    runCli(() => credential(rest))
     break
   case "tmp":
     runCli(() => tmp(rest))

@@ -776,6 +776,7 @@ export function writeRuntimeProfile(
   network: Record<string, unknown>,
   commandPolicies?: Record<string, unknown>,
   extraDirs?: { readDirs?: string[]; writeDirs?: string[]; rootAccess?: "readwrite" | "none" },
+  credentialCapture?: Record<string, unknown>,
 ): string {
   const dir = profileDir()
   const tmpDir = projectTempDir(root)
@@ -806,6 +807,7 @@ export function writeRuntimeProfile(
     unsafe_macos_seatbelt_rules: buildSeatbeltRules(root, gitCommonDir, dir, granted),
   }
   if (commandPolicies) profile.command_policies = commandPolicies
+  if (credentialCapture && Object.keys(credentialCapture).length) profile.credential_capture = credentialCapture
   const json = JSON.stringify(profile, null, 2)
   const file = path.join(dir, createHash("sha256").update(json).digest("hex").slice(0, 16) + ".json")
   if (readSmallRegularFile(file, 1 << 20) !== json) {
@@ -882,6 +884,8 @@ export function buildNonoCommand(input: {
   network: Record<string, unknown>
   /** Optional `command_policies` section (e.g. mediated 1Password signing or CLI tools). */
   commandPolicies?: Record<string, unknown>
+  /** Optional `credential_capture` section for host-side `cmd://` credential sources. */
+  credentialCapture?: Record<string, unknown>
   /** `none` grants nothing inside `root` (and its git common dir); the root is still validated. Defaults to `readwrite`. */
   rootAccess?: "readwrite" | "none"
   options?: SandboxOptions
@@ -892,11 +896,18 @@ export function buildNonoCommand(input: {
   const root = validateRoot(input.root, options)
   const gitCommonDir = input.rootAccess === "none" ? null : resolveGitCommonDir(root)
   const tmpDir = projectTempDir(root)
-  const profilePath = writeRuntimeProfile(root, gitCommonDir, input.network, input.commandPolicies, {
-    readDirs: input.readDirs,
-    writeDirs: input.writeDirs,
-    rootAccess: input.rootAccess,
-  })
+  const profilePath = writeRuntimeProfile(
+    root,
+    gitCommonDir,
+    input.network,
+    input.commandPolicies,
+    {
+      readDirs: input.readDirs,
+      writeDirs: input.writeDirs,
+      rootAccess: input.rootAccess,
+    },
+    input.credentialCapture,
+  )
   return {
     bin,
     profilePath,
