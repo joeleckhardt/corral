@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./tui": "./src/tui.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
   "bin": {
