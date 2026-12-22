@@ -454,6 +454,52 @@ describe("helper inside nono", () => {
       expect(fs.existsSync(path.join(outside, "new.txt"))).toBe(false)
       expect(fs.readFileSync(path.join(outside, "secret.txt"), "utf8")).toBe("top secret\n")
     })
+
+    test("rolls back earlier adds, updates, deletes and moves when a later file is denied during commit", async () => {
+      fs.writeFileSync(file("rb-upd.txt"), "orig\n", { mode: 0o755 })
+      const updInode = fs.statSync(file("rb-upd.txt")).ino
+      fs.writeFileSync(file("rb-del.txt"), "keep me\n", { mode: 0o750 })
+      fs.writeFileSync(file("rb-mv-src.txt"), "src\n", { mode: 0o755 })
+      fs.writeFileSync(file("rb-mv-dst.txt"), "old dst\n", { mode: 0o640 })
+      fs.writeFileSync(file("rb-case.txt"), "case\n")
+      const mvInode = fs.statSync(file("rb-mv-src.txt")).ino
+      const text = wrap(
+        "*** Add File: rb-new/sub/added.txt",
+        "+fresh",
+        "*** Update File: rb-upd.txt",
+        "-orig",
+        "+changed",
+        "*** Delete File: rb-del.txt",
+        "*** Update File: rb-mv-src.txt",
+        "*** Move to: rb-mv-dst.txt",
+        "-src",
+        "+SRC",
+        "*** Update File: rb-case.txt",
+        "*** Move to: RB-CASE.txt",
+        "-case",
+        "+CASE",
+        // Not opened writable during plan (absent), so the kernel denies it only during commit.
+        "*** Add File: .git/hooks/rb-denied",
+        "+evil",
+      )
+      await expect(patchNow(text)).rejects.toThrow(/Sandbox denied/)
+
+      expect(fs.existsSync(file("rb-new"))).toBe(false)
+      expect(fs.readFileSync(file("rb-upd.txt"), "utf8")).toBe("orig\n")
+      expect(fs.statSync(file("rb-upd.txt")).ino).toBe(updInode)
+      expect(fs.statSync(file("rb-upd.txt")).mode & 0o777).toBe(0o755)
+      expect(fs.readFileSync(file("rb-del.txt"), "utf8")).toBe("keep me\n")
+      expect(fs.statSync(file("rb-del.txt")).mode & 0o777).toBe(0o750)
+      expect(fs.readFileSync(file("rb-mv-src.txt"), "utf8")).toBe("src\n")
+      expect(fs.statSync(file("rb-mv-src.txt")).ino).toBe(mvInode)
+      expect(fs.statSync(file("rb-mv-src.txt")).mode & 0o777).toBe(0o755)
+      expect(fs.readFileSync(file("rb-mv-dst.txt"), "utf8")).toBe("old dst\n")
+      expect(fs.statSync(file("rb-mv-dst.txt")).mode & 0o777).toBe(0o640)
+      expect(fs.readdirSync(root)).toContain("rb-case.txt")
+      expect(fs.readdirSync(root)).not.toContain("RB-CASE.txt")
+      expect(fs.readFileSync(file("rb-case.txt"), "utf8")).toBe("case\n")
+      expect(fs.existsSync(file(".git/hooks/rb-denied"))).toBe(false)
+    })
   })
 
   describe("robustness", () => {

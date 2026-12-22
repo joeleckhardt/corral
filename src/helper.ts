@@ -279,7 +279,12 @@ function applyEdit(content: string, params: Params): { next: string; replacement
  * inode and content. A file with several names is refused: the sandbox checks paths, so another name could
  * lead to a protected file.
  */
-function openText(resolved: string, display: string, verb: string, flags: number): { fd: number; text: string; hash: string } {
+function openText(
+  resolved: string,
+  display: string,
+  verb: string,
+  flags: number,
+): { fd: number; raw: Buffer; text: string; hash: string; mode: number; dev: number; ino: number } {
   const kind = fs.statSync(resolved)
   if (!kind.isFile()) throw new HelperError(`Cannot ${verb} special file: ${display}`, "EINVAL")
   const fd = fs.openSync(resolved, flags | fs.constants.O_NONBLOCK)
@@ -295,7 +300,7 @@ function openText(resolved: string, display: string, verb: string, flags: number
     } catch {
       throw new HelperError(`Cannot ${verb} ${display}: it is not valid UTF-8`, "EBINARY")
     }
-    return { fd, text, hash: `${stat.dev}:${stat.ino}:${sha256(raw)}` }
+    return { fd, raw, text, hash: `${stat.dev}:${stat.ino}:${sha256(raw)}`, mode: stat.mode, dev: stat.dev, ino: stat.ino }
   } catch (error) {
     fs.closeSync(fd)
     throw error
@@ -306,11 +311,45 @@ function checkSize(display: string, size: number): void {
   if (size > MAX_FILE_BYTES) throw new HelperError(`${display} is too large (${size} bytes, limit ${MAX_FILE_BYTES})`, "EFBIG")
 }
 
-function writeFd(fd: number, text: string): void {
-  const bytes = Buffer.from(text)
+function writeBytes(fd: number, bytes: Buffer): void {
   fs.ftruncateSync(fd, 0)
   let written = 0
   while (written < bytes.length) written += fs.writeSync(fd, bytes, written, bytes.length - written, written)
+}
+
+function writeFd(fd: number, text: string): void {
+  writeBytes(fd, Buffer.from(text))
+}
+
+function restoreFile(resolved: string, raw: Buffer, mode: number): void {
+  const perm = mode & 0o777
+  const fd = fs.openSync(resolved, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, perm)
+  try {
+    writeBytes(fd, raw)
+    fs.fchmodSync(fd, perm)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+/** Creates missing parent directories for `filePath` and registers rollback steps to remove them if commit fails. */
+function ensureParentDir(filePath: string, undo: Array<() => void>): void {
+  const missing: string[] = []
+  let dir = path.dirname(filePath)
+  while (!fs.statSync(dir, { throwIfNoEntry: false })) {
+    missing.push(dir)
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  for (const d of missing.reverse()) {
+    fs.mkdirSync(d)
+    undo.push(() => {
+      try {
+        fs.rmdirSync(d)
+      } catch {}
+    })
+  }
 }
 
 function edit(params: Params): EditResult {
@@ -333,6 +372,10 @@ function edit(params: Params): EditResult {
 
 interface Snapshot {
   fd?: number
+  raw?: Buffer
+  mode?: number
+  dev?: number
+  ino?: number
   hash: string
   display: string
 }
@@ -354,7 +397,7 @@ type ReadPath = (resolved: string, display: string, writable: boolean) => string
 
 /**
  * Two-phase change of one or more files. The dry run reports the plan and a hash per path; the commit
- * re-verifies every hash before writing anything, so a path that changed in between is never overwritten.
+ * re-verifies every hash before writing anything, and rolls back earlier changes if a later file fails.
  */
 function changeFiles(params: Params, noun: string, plan: (read: ReadPath) => Planned): PlanResult {
   const dryRun = params.dryRun === true
@@ -374,7 +417,7 @@ function changeFiles(params: Params, noun: string, plan: (read: ReadPath) => Pla
         snapshots.set(resolved, { hash: "absent", display })
         return undefined
       }
-      const { fd, text, hash } = openText(resolved, display, noun, writable && !dryRun ? fs.constants.O_RDWR : fs.constants.O_RDONLY)
+      const { fd, raw, text, hash, mode, dev, ino } = openText(resolved, display, noun, writable && !dryRun ? fs.constants.O_RDWR : fs.constants.O_RDONLY)
       try {
         verify(resolved, display, hash)
       } catch (error) {
@@ -382,21 +425,45 @@ function changeFiles(params: Params, noun: string, plan: (read: ReadPath) => Pla
         throw error
       }
       if (!writable || dryRun) fs.closeSync(fd)
-      snapshots.set(resolved, { fd: writable && !dryRun ? fd : undefined, hash, display })
+      snapshots.set(resolved, { fd: writable && !dryRun ? fd : undefined, raw, mode, dev, ino, hash, display })
       return text
     })
     const hashes: Record<string, string> = {}
     for (const [resolved, snap] of snapshots) hashes[resolved] = snap.hash
     if (!dryRun) {
-      for (const { resolved, after, moveTo } of planned.changes) {
-        const snap = snapshots.get(resolved)!
-        if (after === undefined) fs.unlinkSync(resolved)
-        else if (snap.fd !== undefined) writeFd(snap.fd, after)
-        else createFile(resolved, after, snap.display, noun)
-        if (moveTo !== undefined) {
-          fs.mkdirSync(path.dirname(moveTo), { recursive: true })
-          fs.renameSync(resolved, moveTo)
+      const undo: Array<() => void> = []
+      try {
+        for (const { resolved, after, moveTo } of planned.changes) {
+          const snap = snapshots.get(resolved)!
+          if (after === undefined) {
+            fs.unlinkSync(resolved)
+            undo.push(() => restoreFile(resolved, snap.raw!, snap.mode!))
+          } else if (snap.fd !== undefined) {
+            undo.push(() => writeBytes(snap.fd!, snap.raw!))
+            writeFd(snap.fd, after)
+          } else {
+            ensureParentDir(resolved, undo)
+            createFile(resolved, after, snap.display, noun)
+            undo.push(() => fs.unlinkSync(resolved))
+          }
+          if (moveTo !== undefined) {
+            const destSnap = snapshots.get(moveTo)
+            const sameFile = destSnap?.ino !== undefined && destSnap.dev === snap.dev && destSnap.ino === snap.ino
+            ensureParentDir(moveTo, undo)
+            fs.renameSync(resolved, moveTo)
+            undo.push(() => {
+              fs.renameSync(moveTo, resolved)
+              if (destSnap?.raw !== undefined && !sameFile) restoreFile(moveTo, destSnap.raw, destSnap.mode!)
+            })
+          }
         }
+      } catch (error) {
+        for (const step of undo.reverse()) {
+          try {
+            step()
+          } catch {}
+        }
+        throw error
       }
     }
     return { files: planned.files, paths: planned.paths, hashes }
@@ -406,16 +473,9 @@ function changeFiles(params: Params, noun: string, plan: (read: ReadPath) => Pla
 }
 
 function createFile(resolved: string, text: string, display: string, noun: string): void {
-  const open = () => fs.openSync(resolved, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o666)
   let fd: number
   try {
-    try {
-      fd = open()
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-      fs.mkdirSync(path.dirname(resolved), { recursive: true })
-      fd = open()
-    }
+    fd = fs.openSync(resolved, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o666)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
       throw new HelperError(`${display} changed while the ${noun} was pending; read it again and retry`, "ECHANGED")
@@ -424,9 +484,14 @@ function createFile(resolved: string, text: string, display: string, noun: strin
   }
   try {
     writeFd(fd, text)
-  } finally {
+  } catch (error) {
     fs.closeSync(fd)
+    try {
+      fs.unlinkSync(resolved)
+    } catch {}
+    throw error
   }
+  fs.closeSync(fd)
 }
 
 function write(params: Params): PlanResult {
