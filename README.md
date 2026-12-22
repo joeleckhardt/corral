@@ -21,11 +21,11 @@ bun install
 
 ## Enable in OpenCode
 
-You can enable corral globally (recommended if you want the OpenCode Desktop UI) or per project.
+You can enable corral globally (recommended) or per project. OpenCode Desktop loads the GUI plugin from both your global `~/.config/opencode/opencode.json(c)` and active local project `opencode.json(c)` files.
 
-### Global (with OpenCode Desktop UI)
+### Global
 
-OpenCode Desktop only loads GUI plugins configured in your **global** `~/.config/opencode/opencode.json(c)`. Add corral there:
+Add corral to `~/.config/opencode/opencode.json(c)`:
 
 ```jsonc
 // ~/.config/opencode/opencode.json
@@ -40,7 +40,7 @@ Alternatively, symlink the checkout into `~/.config/opencode/plugins/corral`.
 Quit and reopen OpenCode Desktop if it does not pick up the new plugin automatically. You should then see:
 
 - **Settings → Extensions → Plugins → corral** (toggle its Desktop UI on or off)
-- **Settings → Corral** (configure network policy and view recent decisions)
+- **Settings → Corral** (configure policy and view recent decisions)
 
 > **Note:** Loading corral globally sandboxes **every** project you open in OpenCode.
 > - By default, corral only sandboxes projects inside `~/Projects`, `~/.local/share/opencode/worktree`, or `$TMPDIR`. Projects located elsewhere will refuse to run shell/file tools until you add a parent directory to `allowedRoots` (see below).
@@ -49,7 +49,7 @@ Quit and reopen OpenCode Desktop if it does not pick up the new plugin automatic
 >   { "plugins": ["-corral"] }
 >   ```
 
-### Per project (server sandbox only, no Desktop UI)
+### Per project
 
 To try corral on a single project without enabling it globally, add it to that project's `opencode.json`:
 
@@ -60,7 +60,7 @@ To try corral on a single project without enabling it globally, add it to that p
 }
 ```
 
-The shell and file sandboxing work immediately for that project, and you can manage policy via `bin/corral policy`, but OpenCode Desktop will not show **Settings → Corral** or approval dialogs because Desktop only loads GUI plugins from the global config.
+The shell and file sandboxing, the TUI approval dialog, and `bin/corral policy` work immediately for that project, and OpenCode Desktop picks up the GUI plugin while that local project is active.
 
 ## Plugin options
 

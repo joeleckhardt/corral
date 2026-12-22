@@ -268,17 +268,23 @@ export default plugin.defineWindow((ctx) => {
     return count
   }
 
+  function syncAskUi(): void {
+    const pending = pendingAskCount()
+    App.SetBadge(pending > 0 ? pending : undefined)
+    askChanged.Fire()
+  }
+
   function showNextAsk(): void {
     if (activeAskId && asksById.has(activeAskId)) return
     const next = askQueue.find((entry) => !entry.answered)
     if (!next) {
       activeAskId = null
       if (Dialog.IsOpen("ask")) Dialog.Close()
-      askChanged.Fire()
+      syncAskUi()
       return
     }
     activeAskId = next.ask.id
-    askChanged.Fire()
+    syncAskUi()
     Dialog.Open("ask", { id: next.ask.id })
   }
 
@@ -295,7 +301,7 @@ export default plugin.defineWindow((ctx) => {
       if (Dialog.IsOpen("ask")) Dialog.Close()
       showNextAsk()
     } else {
-      askChanged.Fire()
+      syncAskUi()
     }
   }
 
@@ -303,7 +309,7 @@ export default plugin.defineWindow((ctx) => {
     if (entry.answered) return
     entry.answered = true
     entry.busy = true
-    askChanged.Fire()
+    syncAskUi()
     try {
       const opts: ServerRequestOptions = {}
       if (entry.directory) opts.directory = entry.directory
@@ -367,7 +373,11 @@ export default plugin.defineWindow((ctx) => {
       body: copy.notify,
     })
 
-    showNextAsk()
+    if (activeAskId && asksById.has(activeAskId)) {
+      syncAskUi()
+    } else {
+      showNextAsk()
+    }
   }
 
   Server.OnEvent("rpc.corral.ask", { allServers: true }).Connect((event) => {
@@ -387,6 +397,7 @@ export default plugin.defineWindow((ctx) => {
     asksById.clear()
     askQueue.length = 0
     activeAskId = null
+    App.SetBadge(undefined)
   })
 
   // Per-location active status probe --------------------------------------------------------------
@@ -440,6 +451,27 @@ export default plugin.defineWindow((ctx) => {
     return cached
   }
 
+  function openPendingAsk(): void {
+    if (activeAskId && asksById.has(activeAskId)) {
+      Dialog.Open("ask", { id: activeAskId })
+    } else {
+      showNextAsk()
+    }
+  }
+
+  ctx.AddCommand({
+    id: "open-settings",
+    title: I18n.T("command.openSettings"),
+    run: () => Layout.OpenSettings("corral"),
+  })
+
+  ctx.AddCommand({
+    id: "review-approval",
+    title: I18n.T("command.reviewApproval"),
+    hidden: () => pendingAskCount() === 0,
+    run: openPendingAsk,
+  })
+
   // Always-visible titlebar status item -----------------------------------------------------------
 
   const titlebarItem = ctx.AddTitlebarItem({
@@ -471,11 +503,7 @@ export default plugin.defineWindow((ctx) => {
     },
     run: () => {
       if (pendingAskCount() > 0) {
-        if (activeAskId && asksById.has(activeAskId)) {
-          Dialog.Open("ask", { id: activeAskId })
-        } else {
-          showNextAsk()
-        }
+        openPendingAsk()
         return
       }
       Layout.OpenSettings("corral")
@@ -496,6 +524,12 @@ export default plugin.defineWindow((ctx) => {
     refreshCurrentLocationStatus()
   })
   statusChanged.Connect(() => titlebarItem.Refresh())
+  askChanged.Connect(() => titlebarItem.Refresh())
+  I18n.Changed.Connect(() => {
+    changed.Fire()
+    askChanged.Fire()
+    titlebarItem.Refresh()
+  })
 
   // Approval modal dialog -------------------------------------------------------------------------
 

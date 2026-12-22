@@ -110,5 +110,7 @@
   "titlebar.off": "Corral off",
   "titlebar.inactive": "Corral is disabled for this project — click to open settings",
   "titlebar.pending.one": "{{count}} pending approval",
-  "titlebar.pending.other": "{{count}} pending approvals"
+  "titlebar.pending.other": "{{count}} pending approvals",
+  "command.openSettings": "Corral: Open settings",
+  "command.reviewApproval": "Corral: Review pending approval"
 }
