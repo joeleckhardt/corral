@@ -46,6 +46,12 @@ title = "Tools & MCP"
 keywords = "corral cli tools aws glab gh kubectl terraform mcp execute websearch code mode"
 
 [[settings_search]]
+id = "corral.credentials"
+page = "corral"
+title = "Credentials"
+keywords = "corral credentials proxy tokens keychain github gitlab api"
+
+[[settings_search]]
 id = "corral.logs"
 page = "corral"
 title = "Access Log"

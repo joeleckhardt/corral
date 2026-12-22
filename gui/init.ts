@@ -6,6 +6,7 @@ const PRESETS = ["none", "minimal", "developer", "claude-code", "codex", "openco
 const UNKNOWN = ["allow", "ask", "deny"] as const
 const TOOL_MODES = ["allow", "ask", "deny"] as const
 const MCP_MODES = ["sandbox", "host", "deny"] as const
+const CREDENTIAL_MODES = ["off", "read", "ask-write", "full"] as const
 const BUILTIN_TOOLS = ["execute", "websearch"] as const
 const LOG_COUNT = 100
 const DEFAULT_VALUE = "__default__"
@@ -13,19 +14,54 @@ const DEFAULT_VALUE = "__default__"
 type Decision = "allow_once" | "allow_session" | "allow_project" | "always_allow" | "deny" | "deny_project" | "always_deny"
 type ToolMode = (typeof TOOL_MODES)[number]
 type McpMode = (typeof MCP_MODES)[number]
-type TabId = "network" | "filesystem" | "tools" | "logs"
-type LogFilter = "all" | "network" | "command" | "tool"
+type CredentialMode = (typeof CREDENTIAL_MODES)[number]
+type CredentialSource =
+  | { type: "keychain" }
+  | { type: "op"; ref: string }
+  | { type: "command"; command: string[] }
+  | { type: "env"; name: string }
+type TabId = "network" | "filesystem" | "tools" | "credentials" | "logs"
+type LogFilter = "all" | "network" | "command" | "tool" | "endpoint"
 type LogSortKey = "time" | "kind" | "target" | "decision" | "project"
 type SortDir = "asc" | "desc"
 
+interface CredentialPolicy {
+  mode: CredentialMode
+  source?: CredentialSource
+  upstream?: string
+  envVar?: string
+  header?: string
+  format?: string
+  phantomFormat?: string
+  allowEndpoints?: string[]
+}
+
+interface CredentialPresetInfo {
+  name: string
+  label: string
+  description: string
+  upstream: string
+  envVar: string
+  header: string
+  format?: string
+  phantomFormat?: string
+  captureAvailable: boolean
+  captureCommand?: string[]
+  keychainStored: boolean
+}
+
 interface AskEvent {
   id: string
-  kind?: "network" | "command" | "tool"
+  kind?: "network" | "command" | "tool" | "endpoint"
   root: string
   host?: string
   port?: number
   command?: string
   args?: string[]
+  route?: string
+  method?: string
+  path?: string
+  upstream?: string
   expires: number
 }
 
@@ -48,6 +84,7 @@ interface PolicyFields {
   writeDirs?: string[]
   tools?: Record<string, ToolMode>
   mcp?: Record<string, McpMode>
+  credentials?: Record<string, CredentialPolicy>
   execute?: ToolMode
   websearch?: ToolMode
 }
@@ -65,18 +102,24 @@ interface PolicyResult {
   projectOverrides: PolicyFields
   merged: Required<PolicyFields>
   toolPresets?: Array<{ name: string; description: string; installed: boolean }>
+  credentialPresets?: CredentialPresetInfo[]
+  credentialKeychain?: Record<string, boolean>
   sandboxPaths?: SandboxPathEntry[]
   mcpServers?: Array<{ name: string; type: "local" | "remote"; url?: string }>
 }
 
 interface LogEntry {
-  kind?: "network" | "command" | "tool"
+  kind?: "network" | "command" | "tool" | "endpoint"
   time: string
   decision: string
   host?: string
   port?: number
   command?: string
   args?: string[]
+  route?: string
+  method?: string
+  path?: string
+  upstream?: string
   root: string
   mode: string
 }
@@ -103,6 +146,7 @@ function rpcError(res: ServerResponse): string {
 function targetTab(target: string | undefined): TabId | null {
   if (target === "corral.filesystem") return "filesystem"
   if (target === "corral.tools" || target === "corral.mcp" || target === "corral.builtin") return "tools"
+  if (target === "corral.credentials") return "credentials"
   if (target === "corral.logs") return "logs"
   if (target === "corral.preset" || target === "corral.unknown" || target === "corral.localhost") return "network"
   return null
@@ -151,6 +195,15 @@ export default plugin.defineWindow((ctx) => {
   const writeDirEditor = ctx.CreateEditor("")
   const customToolEditor = ctx.CreateEditor("")
   const customMcpEditor = ctx.CreateEditor("")
+  const customCredNameEditor = ctx.CreateEditor("")
+  const customCredUpstreamEditor = ctx.CreateEditor("")
+  const customCredEnvEditor = ctx.CreateEditor("")
+  const customCredHeaderEditor = ctx.CreateEditor("Authorization")
+  const secretTokenEditor = ctx.CreateEditor("")
+  let secretDialogName: string | null = null
+  let secretDialogBusy = false
+  let customCredMode: CredentialMode = "read"
+  const secretChanged = ctx.CreateSignal()
 
   ctx.BindHotState(
     (): HotState => ({
@@ -248,6 +301,41 @@ export default plugin.defineWindow((ctx) => {
   const removeDir = (dir: string) => update({ forgetDir: [dir] })
   const setTool = (name: string, mode: ToolMode | null) => update({ setTool: { name, mode } })
   const setMcp = (name: string, mode: McpMode | null) => update({ setMcp: { name, mode } })
+  const setCredential = (name: string, next: CredentialPolicy | null) => update({ setCredential: { name, policy: next } })
+
+  async function saveCredentialSecret(name: string, secret: string): Promise<boolean> {
+    secretDialogBusy = true
+    secretChanged.Fire()
+    try {
+      await rpc("setCredentialSecret", { name, secret })
+      Toast.Success(I18n.T("title"), I18n.T("credentials.savedToast", { name }))
+      await refresh(selectedRoot())
+      return true
+    } catch (e) {
+      Toast.Error(I18n.T("title"), e instanceof Error ? e.message : String(e))
+      return false
+    } finally {
+      secretDialogBusy = false
+      secretChanged.Fire()
+    }
+  }
+
+  async function removeCredentialSecret(name: string): Promise<void> {
+    try {
+      await rpc("deleteCredentialSecret", { name })
+      Toast.Success(I18n.T("title"), I18n.T("credentials.removedToast", { name }))
+      await refresh(selectedRoot())
+    } catch (e) {
+      Toast.Error(I18n.T("title"), e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  function openSecretDialog(name: string): void {
+    secretDialogName = name
+    secretTokenEditor.SetText("")
+    secretChanged.Fire()
+    Dialog.Open("credential-secret", { name })
+  }
 
   async function pickDir(access: "read" | "write"): Promise<void> {
     const dir = await Workspace.PickDirectoryAsync({ title: I18n.T(`dirs.${access}Title`) })
@@ -327,6 +415,17 @@ export default plugin.defineWindow((ctx) => {
 
   function askCopy(ask: AskEvent): { title: string; description: string; notify: string; subject: string } {
     const project = basename(ask.root)
+    if (ask.kind === "endpoint") {
+      const route = ask.route || ""
+      const method = ask.method || "REQUEST"
+      const target = ask.upstream ? `${ask.upstream}${ask.path || ""}` : `${route}${ask.path || ""}`
+      return {
+        title: I18n.T("ask.endpointTitle", { route }),
+        description: I18n.T("ask.endpointDescription", { route, project, root: ask.root }),
+        notify: I18n.T("ask.endpointNotify", { route, method, path: ask.path || "", project }),
+        subject: `${method} ${target}`,
+      }
+    }
     if (ask.kind === "tool") {
       const tool = ask.command || ""
       return {
@@ -587,6 +686,66 @@ export default plugin.defineWindow((ctx) => {
               variant: "contrast",
               disabled: entry.busy,
               onPress: () => answerAsk(entry, "always_allow"),
+            }),
+          ]),
+        ]),
+      )
+    },
+  })
+
+  // Credential secret dialog (write-only to macOS Keychain) ---------------------------------------
+
+  ctx.AddDialog({
+    id: "credential-secret",
+    size: "normal",
+    onDismiss: () => {
+      secretDialogName = null
+      secretTokenEditor.SetText("")
+    },
+    render: (view) => {
+      const name = secretDialogName
+      if (!name) return null
+      const submit = async () => {
+        const value = secretTokenEditor.Text().trim()
+        if (!value || secretDialogBusy) return
+        if (await saveCredentialSecret(name, value)) {
+          secretTokenEditor.SetText("")
+          secretDialogName = null
+          Dialog.Close()
+        }
+      }
+      return view.Memo("secret-dialog", `${name}:${secretDialogBusy}:${secretChanged.Version()}:${secretTokenEditor.Version()}`, () =>
+        ui.col({ w: "full", gap: 16, pb: 16 }, [
+          ui.dialogHeader({
+            title: I18n.T("credentials.tokenDialogTitle", { name }),
+            description: I18n.T("credentials.tokenDialogDescription"),
+          }),
+          ui.box({ px: 16 }, [
+            ui.field({
+              editor: secretTokenEditor,
+              secure: true,
+              placeholder: I18n.T("credentials.tokenPlaceholder"),
+              label: I18n.T("credentials.tokenLabel"),
+              dir: "ltr",
+              onSubmit: submit,
+            }),
+          ]),
+          ui.row({ px: 16, gap: 8, justify: "end" }, [
+            ui.button({
+              text: I18n.T("credentials.cancel"),
+              variant: "ghost-muted",
+              disabled: secretDialogBusy,
+              onPress: () => {
+                secretTokenEditor.SetText("")
+                secretDialogName = null
+                Dialog.Close()
+              },
+            }),
+            ui.button({
+              text: I18n.T("credentials.saveToken"),
+              variant: "contrast",
+              disabled: secretDialogBusy,
+              onPress: submit,
             }),
           ]),
         ]),
@@ -1053,6 +1212,237 @@ export default plugin.defineWindow((ctx) => {
     return ui.settingsList({ title: I18n.T("tools.title") }, rows)
   }
 
+  function renderCredentialsView(): UiNode {
+    const current = policy
+    const presets = (current && current.credentialPresets) || []
+    const presetMap = new Map<string, CredentialPresetInfo>()
+    for (const p of presets) presetMap.set(p.name, p)
+    const keychainMap = (current && current.credentialKeychain) || {}
+    const configCreds = (current && current.config.credentials) || {}
+    const globalCreds = (current && current.overrides.credentials) || {}
+    const projectCreds = (current && current.projectOverrides && current.projectOverrides.credentials) || {}
+    const mergedCreds = (current && current.merged.credentials) || {}
+
+    const submitCustom = async () => {
+      const name = customCredNameEditor.Text().trim().toLowerCase()
+      const upstream = customCredUpstreamEditor.Text().trim()
+      const envVar = customCredEnvEditor.Text().trim()
+      const header = customCredHeaderEditor.Text().trim() || "Authorization"
+      if (!name || !upstream || !envVar) return
+      const ok = await setCredential(name, {
+        mode: customCredMode,
+        source: { type: "keychain" },
+        upstream,
+        envVar,
+        header,
+      })
+      if (ok) {
+        customCredNameEditor.SetText("")
+        customCredUpstreamEditor.SetText("")
+        customCredEnvEditor.SetText("")
+        customCredHeaderEditor.SetText("Authorization")
+      }
+    }
+
+    const configuredNames = Object.keys(mergedCreds).sort()
+    const availablePresets = presets.filter((p) => !mergedCreds[p.name])
+
+    const rows: UiNode[] = []
+    if (availablePresets.length > 0) {
+      rows.push(
+        ui.settingsRow(
+          {
+            id: "corral.credentials",
+            title: I18n.T("credentials.quickAddTitle"),
+            description: I18n.T("credentials.quickAddDescription"),
+          },
+          ui.row(
+            { gap: 6, wrap: true, justify: "end" },
+            availablePresets.map((preset) =>
+              ui.button({
+                key: `preset:cred:${preset.name}`,
+                text: `+ ${preset.label}`,
+                size: "small",
+                onPress: () => {
+                  const source: CredentialSource = preset.captureAvailable && preset.captureCommand
+                    ? { type: "command", command: preset.captureCommand }
+                    : { type: "keychain" }
+                  void setCredential(preset.name, { mode: "read", source })
+                },
+              }),
+            ),
+          ),
+        ),
+      )
+    }
+
+    if (configuredNames.length === 0) {
+      rows.push(ui.settingsRow({ id: availablePresets.length === 0 ? "corral.credentials" : "corral.credentials.none", title: I18n.T("host.none") }))
+    } else {
+      for (const name of configuredNames) {
+        const preset = presetMap.get(name)
+        const cfg = configCreds[name]
+        const glob = globalCreds[name]
+        const proj = projectCreds[name]
+        const merged = mergedCreds[name]!
+        const globalMode = (glob && glob.mode) || (cfg && cfg.mode) || "off"
+        const effectiveMode = isProject() ? (proj && proj.mode) || globalMode : globalMode
+        const overridden = isProject() ? proj !== undefined : glob !== undefined
+        const fallbackMode = isProject() ? globalMode : (cfg && cfg.mode) || "off"
+        const resetLabel = isProject()
+          ? I18n.T("scope.resetToGlobal", { value: I18n.T(`credentials.mode.${fallbackMode}`) })
+          : I18n.T("scope.resetToDefault", { value: I18n.T(`credentials.mode.${fallbackMode}`) })
+
+        const effectiveSource = merged.source || (preset && preset.captureAvailable && preset.captureCommand ? { type: "command", command: preset.captureCommand } as CredentialSource : { type: "keychain" } as CredentialSource)
+        const stored = Boolean(keychainMap[name])
+        const sourceBadge: { text: string; variant: UiBadgeProps["variant"] } =
+          effectiveSource.type === "command"
+            ? { text: I18n.T("credentials.source.command", { cmd: effectiveSource.command.join(" ") }), variant: "success" }
+            : effectiveSource.type === "op"
+              ? { text: I18n.T("credentials.source.op"), variant: "subtle" }
+              : effectiveSource.type === "env"
+                ? { text: I18n.T("credentials.source.env", { name: effectiveSource.name }), variant: "subtle" }
+                : stored
+                  ? { text: I18n.T("credentials.source.keychainOk"), variant: "success" }
+                  : { text: I18n.T("credentials.source.keychainMissing"), variant: "warning" }
+
+        const descParts: string[] = []
+        const upstream = merged.upstream || (preset && preset.upstream)
+        const envVar = merged.envVar || (preset && preset.envVar)
+        if (upstream) descParts.push(upstream)
+        if (envVar) descParts.push(`$${envVar}`)
+        const tags = sourceTags(Boolean(cfg), Boolean(glob), Boolean(proj))
+        if (tags) descParts.push(tags)
+
+        const controls: UiNode[] = [
+          ui.badge({ text: sourceBadge.text, variant: sourceBadge.variant }),
+        ]
+        if (effectiveSource.type === "keychain") {
+          controls.push(
+            ui.button({
+              text: I18n.T(stored ? "credentials.updateToken" : "credentials.setToken"),
+              size: "small",
+              onPress: () => openSecretDialog(name),
+            }),
+          )
+          if (stored) {
+            controls.push(
+              ui.iconButton({
+                icon: "trash",
+                size: "small",
+                variant: "ghost-muted",
+                label: I18n.T("credentials.removeToken", { name }),
+                onPress: () => void removeCredentialSecret(name),
+              }),
+            )
+          }
+        }
+        controls.push(
+          withReset(
+            ui.select({
+              key: `select:cred:${name}`,
+              label: name,
+              options: CREDENTIAL_MODES.map((m) => ({ value: m, label: I18n.T(`credentials.mode.${m}`) })),
+              value: effectiveMode,
+              onChange: (event) => {
+                if (!event.value) return
+                const mode = event.value as CredentialMode
+                const base = isProject() ? proj || {} : glob || {}
+                if (mode === fallbackMode && Object.keys(base).filter((k) => k !== "mode").length === 0) {
+                  void setCredential(name, null)
+                } else {
+                  void setCredential(name, { ...base, mode })
+                }
+              },
+            }),
+            overridden,
+            resetLabel,
+            () => void setCredential(name, null),
+          ),
+        )
+
+        rows.push(
+          ui.settingsRow(
+            {
+              key: `cred:${name}`,
+              id: `corral.credentials.${name}`,
+              title: preset ? `${preset.label} (${name})` : name,
+              description: descParts.join(" · "),
+            },
+            ui.row({ gap: 8, align: "center", wrap: true, justify: "end" }, controls),
+          ),
+        )
+      }
+    }
+
+    const customSection = ui.settingsList({ title: I18n.T("credentials.customTitle") }, [
+      ui.settingsRow(
+        {
+          id: "corral.credentials.custom",
+          title: I18n.T("credentials.addTitle"),
+          description: I18n.T("credentials.addDescription"),
+        },
+        ui.col({ gap: 8, w: 380 }, [
+          ui.row({ gap: 8 }, [
+            ui.field({
+              editor: customCredNameEditor,
+              placeholder: "myapi",
+              label: I18n.T("credentials.fieldName"),
+              grow: 1,
+              dir: "ltr",
+            }),
+            ui.field({
+              editor: customCredEnvEditor,
+              placeholder: "MYAPI_TOKEN",
+              label: I18n.T("credentials.fieldEnvVar"),
+              grow: 1,
+              dir: "ltr",
+            }),
+          ]),
+          ui.row({ gap: 8 }, [
+            ui.field({
+              editor: customCredUpstreamEditor,
+              placeholder: "https://api.example.com",
+              label: I18n.T("credentials.fieldUpstream"),
+              grow: 1,
+              dir: "ltr",
+            }),
+            ui.field({
+              editor: customCredHeaderEditor,
+              placeholder: "Authorization",
+              label: I18n.T("credentials.fieldHeader"),
+              w: 130,
+              dir: "ltr",
+            }),
+          ]),
+          ui.row({ gap: 8, justify: "end", align: "center" }, [
+            ui.select({
+              key: "select:cred:custom-mode",
+              label: I18n.T("tools.modeLabel"),
+              options: CREDENTIAL_MODES.filter((m) => m !== "off").map((m) => ({
+                value: m,
+                label: I18n.T(`credentials.mode.${m}`),
+              })),
+              value: customCredMode,
+              onChange: (event) => {
+                if (event.value) {
+                  customCredMode = event.value as CredentialMode
+                  changed.Fire()
+                }
+              },
+            }),
+            ui.button({ text: I18n.T("host.addButton"), onPress: submitCustom }),
+          ]),
+        ]),
+      ),
+    ])
+
+    return ui.col({ w: "full", gap: 16 }, [
+      ui.settingsList({ title: I18n.T("credentials.title") }, rows),
+      customSection,
+    ])
+  }
+
   function renderLogActions(entry: LogEntry): UiNode | undefined {
     const isCmd = entry.kind === "command"
     const isTool = entry.kind === "tool"
@@ -1102,7 +1492,12 @@ export default plugin.defineWindow((ctx) => {
       })
       .map((entry, index) => {
         const kind = entry.kind || "network"
-        const target = kind === "command" || kind === "tool" ? formatCommand(entry.command, entry.args) : `${entry.host}:${entry.port}`
+        const target =
+          kind === "endpoint"
+            ? `${entry.method || ""} ${entry.route || ""}${entry.path || ""}`.trim()
+            : kind === "command" || kind === "tool"
+              ? formatCommand(entry.command, entry.args)
+              : `${entry.host}:${entry.port}`
         const ms = Date.parse(entry.time)
         const time = Number.isFinite(ms) ? I18n.Date(ms, "dateTime") : entry.time
         return {
@@ -1141,6 +1536,7 @@ export default plugin.defineWindow((ctx) => {
               { value: "network", label: I18n.T("log.filterNetwork") },
               { value: "command", label: I18n.T("log.filterCommand") },
               { value: "tool", label: I18n.T("log.filterTool") },
+              { value: "endpoint", label: I18n.T("log.filterEndpoint") },
             ],
             value: logFilter,
             onChange: (event) => {
@@ -1231,6 +1627,7 @@ export default plugin.defineWindow((ctx) => {
     { id: "network", label: "tab.network", icon: "globe" },
     { id: "filesystem", label: "tab.filesystem", icon: "folder" },
     { id: "tools", label: "tab.tools", icon: "terminal" },
+    { id: "credentials", label: "tab.credentials", icon: "lock" },
     { id: "logs", label: "tab.logs", icon: "bullet-list" },
   ]
 
@@ -1246,6 +1643,7 @@ export default plugin.defineWindow((ctx) => {
       { id: "corral.localhost", title: I18n.T("localhost.title") },
       { id: "corral.filesystem", title: I18n.T("tab.filesystem"), keywords: "directories paths read write" },
       { id: "corral.tools", title: I18n.T("tab.tools"), keywords: "cli tools aws glab gh kubectl terraform mcp execute websearch code mode" },
+      { id: "corral.credentials", title: I18n.T("tab.credentials"), keywords: "credentials proxy tokens keychain github gitlab api" },
       { id: "corral.logs", title: I18n.T("tab.logs"), keywords: "access log decisions history" },
     ],
     renderActions: (view) =>
@@ -1288,6 +1686,10 @@ export default plugin.defineWindow((ctx) => {
         writeDirEditor.Version(),
         customToolEditor.Version(),
         customMcpEditor.Version(),
+        customCredNameEditor.Version(),
+        customCredUpstreamEditor.Version(),
+        customCredEnvEditor.Version(),
+        customCredHeaderEditor.Version(),
       ].join(":")
 
       return view.Memo("settings", memoVersion, () => {
@@ -1531,6 +1933,8 @@ export default plugin.defineWindow((ctx) => {
             sections.push(renderBuiltinToolsView())
             sections.push(renderMcpView())
             sections.push(renderToolsView())
+          } else if (tab === "credentials") {
+            sections.push(renderCredentialsView())
           } else if (tab === "logs") {
             sections.push(renderLogsView())
           }

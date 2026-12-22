@@ -119,17 +119,19 @@ Policy is loaded from optional JSON files (all fields optional):
   - `"deny"` — block
 - **`localhost`** (default `true`): allow sandboxed processes to connect to and listen on localhost ports (needed for local dev servers). Turning it off also blocks loopback addresses through the proxy. Note that macOS Seatbelt cannot restrict binding by interface, so with `true` a dev server started by the agent may be reachable on the LAN.
 - **`mcp`** (default `{}`): maps an MCP server name from your OpenCode config to `"sandbox"`, `"host"` or `"deny"`. Servers not listed run `"sandbox"`ed. Per-server entries merge across config, global and project files, the most specific one winning.
+- **`credentials`** (default `{}`): configures API services injected by nono's reverse proxy so sandboxed shells and MCP servers only see a phantom token while the real secret stays on the host (macOS Keychain under service `"corral"`, `op://` 1Password references, host `command` capture such as `gh auth token`, or host `env`). Never store secret values in `policy.json`. Modes per service: `"off"`, `"read"` (GET/HEAD/OPTIONS only), `"ask-write"` (reads allowed, writes prompt in Desktop/TUI), or `"full"`.
 - **`execute`** (default `"ask"`): OpenCode's Code Mode `execute` tool. `"allow"`, `"ask"` or `"deny"`.
 - **`websearch`** (default `"allow"`): OpenCode's built-in `websearch` tool. `"allow"`, `"ask"` or `"deny"`.
 
 ### Managing from Desktop
 
-In **Settings → Corral** (when corral is loaded globally), the page is split into four tabs so it stays uncluttered:
+In **Settings → Corral**, the page is split into five tabs so it stays uncluttered:
 
 - **Network:** switch scope between **This project** and **Global**, configure `preset`, `unknown` ("Other hosts"), `localhost`, and allowed/denied host patterns (`from config`, `global`, `project`).
 - **Directories:** add extra read-only or read-write directories per project or globally (with a native folder picker in Desktop). Changes apply immediately on the next tool call and restart the file helper automatically.
 - **Tools & MCP:** set **Code Mode (execute)** and **Web Search (websearch)** to Allow, Ask or Deny; set each MCP server (the ones found in OpenCode's config, or any name you type) to **Sandbox**, **Host** or **Deny**; and mediate CLI tools (`aws`, `glab`, `gh`, `kubectl`, `terraform`, or any custom executable on `PATH`) in their own nono sub-sandbox with **Allow**, **Ask**, or **Deny** (globally or per project). Credentials (e.g. `~/.aws`, `~/.config/glab-cli`, macOS keychain) stay inaccessible to the agent shell and are only granted inside the mediated tool's sub-sandbox. Each sub-sandbox can also read the system and Nix/mise/Homebrew binaries (so `glab` can run `git` and `/usr/bin/security` for keychain lookups) and your global git config, including `includeIf` files that apply to the project. The built-in presets also refuse invocations that print the credentials they hold, even when allowed: `gh auth token` and `--show-token` (`gh`, `glab`), `glab config get token`, `aws configure export-credentials` and `aws configure get`, and `kubectl config view`. This is a guard against accidents and obvious exfiltration, not a boundary: an allowed tool can still use its credentials through other commands.
-- **Access Log:** filterable history of recent network, CLI tool and built-in tool decisions with one-click **Allow** / **Deny** buttons.
+- **Credentials:** configure proxy-injected API tokens (presets for **GitHub**, **GitLab**, or any custom HTTPS API) with modes **Off**, **Read-only**, **Ask on write**, or **Full access**. Tokens are stored write-only in your macOS Keychain (or captured on the host via e.g. `gh auth token`) and never written to policy files or exposed to the sandbox.
+- **Access Log:** filterable history of recent network, CLI tool, built-in tool, and proxied API write decisions with one-click **Allow** / **Deny** buttons.
 
 When **Other hosts**, a mediated **CLI tool**, **execute** or **websearch** is set to **Ask**, reaching an unknown host or invoking that tool opens an approval dialog in OpenCode Desktop and the OpenCode TUI (and sends a system notification if the app or terminal is in the background) with choices: **Deny**, **Allow once**, **Allow for this command** / **Allow for this session**, **Allow for this project**, **Always allow**, **Deny for this project**, and **Always deny**.
 
@@ -153,7 +155,14 @@ bin/corral policy tool glab allow
 bin/corral policy execute ask          # allow | ask | deny | reset
 bin/corral policy websearch deny       # allow | ask | deny | reset
 bin/corral policy mcp github host      # sandbox | host | deny | reset
+bin/corral policy credential github read         # off | read | ask-write | full | reset
+bin/corral policy credential github allow "POST:/repos/myorg/*/issues"
 bin/corral policy log 20
+
+# Store/remove/list API tokens in macOS Keychain (never written to policy.json):
+bin/corral credential set gitlab
+bin/corral credential list
+bin/corral credential remove gitlab
 
 # Per-project overrides (defaults to current directory if no path is given):
 bin/corral policy --project allow api.linear.app
@@ -194,7 +203,7 @@ Changes take effect on the next command and for any new unknown hosts on running
 - Multi-file `patch` rolls back earlier changes in the same patch if a later file fails, but is not crash-atomic (a process kill mid-commit can still leave earlier files modified).
 - OpenCode v2 has a cold-start race where the first shell command at a location can run before plugins finish loading, bypassing the sandbox until the plugin is active.
 - Replacing the shell with `corral-shell` affects OpenCode's shell detection after the hook; shell-specific syntax handling in Desktop is untested.
-- Network policy applies to sandboxed shell commands, `webfetch` and sandboxed MCP servers. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect, macOS DNS lookups still go out, and `unknown: "ask"` denies unless an OpenCode Desktop window or TUI session answers in time (headless `opencode serve` sessions without a connected UI never answer). There is no credential proxy yet.
+- Network policy applies to sandboxed shell commands, `webfetch` and sandboxed MCP servers. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot connect, macOS DNS lookups still go out, and `unknown: "ask"` denies unless an OpenCode Desktop window or TUI session answers in time (headless `opencode serve` sessions without a connected UI never answer).
 - macOS only.
 - The OpenCode GUI plugin API (`./gui-experimental`) is experimental and may change between releases.
 
