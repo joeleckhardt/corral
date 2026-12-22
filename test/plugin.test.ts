@@ -657,7 +657,7 @@ describe("execute and websearch gating", () => {
     await call("execute", { code: "ok" })
     expect(last()).toMatchObject({ kind: "tool", command: "execute", args: ["ok"], decision: "allow", mode: "allow" })
     setOverride("execute", "deny")
-    await expect(call("execute", { code: "no" })).rejects.toMatchObject({ _tag: "Tool.Error", message: expect.stringContaining("corral net execute") })
+    await expect(call("execute", { code: "no" })).rejects.toMatchObject({ _tag: "Tool.Error", message: expect.stringContaining("corral policy execute") })
     expect(last()).toMatchObject({ decision: "deny", mode: "deny", args: ["no"] })
     reset()
     expect(rpc.events.filter((event) => event.name === "ask")).toHaveLength(asks)

@@ -9,7 +9,7 @@ import rpcDefinition from "./rpc.ts"
 import { HelperClient, HelperError } from "./helper-client.ts"
 import type { McpServerInfo } from "./rpc.ts"
 import type { EditResult, GlobResult, GrepResult, PlanResult, ReadResult } from "./types.ts"
-import { CorralError, displayPath, isSecretEnvName, packageRoot, type SandboxOptions } from "./sandbox.ts"
+import { cleanTempDirs, CorralError, displayPath, isSecretEnvName, packageRoot, type SandboxOptions } from "./sandbox.ts"
 import { runSandboxedWebfetch } from "./webfetch.ts"
 import { configDir, stateDir } from "./xdg.ts"
 
@@ -38,6 +38,9 @@ export default Plugin.define({
       allowedRoots: stringList(ctx.options.allowedRoots),
       nonoBin: typeof ctx.options.nonoBin === "string" ? ctx.options.nonoBin : undefined,
     }
+    try {
+      cleanTempDirs()
+    } catch {}
     const helper = new HelperClient(root, options)
     let registration: Awaited<ReturnType<typeof ctx.rpc.register<typeof rpcDefinition>>> | undefined
     const asks = createAsks(async (name, data) => void (await registration?.events.emit(name, data)))
@@ -194,7 +197,7 @@ export default Plugin.define({
       }
       if (mode === "deny") {
         log("deny", "deny")
-        throw new ToolError({ message: `Sandbox policy denies "${tool}" (change via \`corral net ${tool} allow|ask\` or Settings → Corral)` })
+        throw new ToolError({ message: `Sandbox policy denies "${tool}" (change via \`corral policy ${tool} allow|ask\` or Settings → Corral)` })
       }
       if (mode === "allow") return log("allow", "allow")
       if (sessionAllowedTools.has(key)) return log("allow_session", "ask")

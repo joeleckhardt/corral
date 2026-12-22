@@ -1156,3 +1156,61 @@ describe("mcp wrapper", () => {
     expect(broken.stdout).toBe("")
   })
 })
+
+describe("cli policy and tmp commands", () => {
+  const corral = path.join(repo, "bin/corral")
+  const xdg = projectsTemp(".corral-cli-")
+  const env = {
+    PATH: process.env.PATH!,
+    HOME: home,
+    TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
+    XDG_CONFIG_HOME: path.join(xdg, "config"),
+    XDG_STATE_HOME: path.join(xdg, "state"),
+  }
+  afterAll(() => fs.rmSync(xdg, { recursive: true, force: true }))
+
+  const runCli = (args: string[], cwd = root) => spawnSync(corral, args, { cwd, encoding: "utf8", env })
+
+  test("policy and net alias manage overrides identically", () => {
+    expect(runCli(["policy", "allow", "example.com"]).status).toBe(0)
+    const shown = JSON.parse(runCli(["policy", "show"]).stdout)
+    expect(shown.policy.allow).toContain("example.com")
+
+    expect(runCli(["net", "deny", "bad.example"]).status).toBe(0)
+    const viaAlias = JSON.parse(runCli(["net", "show"]).stdout)
+    expect(viaAlias.policy.allow).toContain("example.com")
+    expect(viaAlias.policy.deny).toContain("bad.example")
+
+    expect(runCli(["policy", "--project", "execute", "allow"]).status).toBe(0)
+    const proj = JSON.parse(runCli(["policy", "--project", "show"]).stdout)
+    expect(proj.policy.execute).toBe("allow")
+  })
+
+  test("tmp clean removes stale entries by default and all entries with --all", () => {
+    const saved = process.env.XDG_STATE_HOME
+    process.env.XDG_STATE_HOME = env.XDG_STATE_HOME
+    try {
+      const dir = projectTempDir(root)
+      const oldFile = path.join(dir, "old")
+      const freshFile = path.join(dir, "fresh")
+      fs.writeFileSync(oldFile, "1")
+      fs.writeFileSync(freshFile, "2")
+      const old = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
+      fs.utimesSync(oldFile, old, old)
+
+      const first = runCli(["tmp", "clean", "--project"])
+      expect(first.status).toBe(0)
+      expect(first.stdout.trim()).toBe("removed 1 entry")
+      expect(fs.existsSync(oldFile)).toBe(false)
+      expect(fs.existsSync(freshFile)).toBe(true)
+
+      const second = runCli(["tmp", "clean", "--project", "--all"])
+      expect(second.status).toBe(0)
+      expect(second.stdout.trim()).toBe("removed 1 entry")
+      expect(fs.existsSync(freshFile)).toBe(false)
+    } finally {
+      if (saved === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = saved
+    }
+  })
+})

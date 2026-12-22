@@ -9,6 +9,7 @@ import {
   buildNonoCommand,
   buildOnePasswordCommandPolicies,
   buildSeatbeltRules,
+  cleanTempDirs,
   CorralError,
   detectOnePasswordSigning,
   globalGitConfigFiles,
@@ -513,6 +514,61 @@ describe("per-project TMPDIR", () => {
     for (const key of ["fs_read", "fs_write"]) expect(sandbox[key]).not.toContain("$TMPDIR")
     const op = buildOnePasswordCommandPolicies({ executable: "/bin/sh", socket: "/x.sock", readFiles: [] }, projectTempDir(root)) as any
     expect(op.commands["op-ssh-sign"].from.session.sandbox.fs_write).toEqual([projectTempDir(root)])
+  })
+
+  test("cleanTempDirs prunes stale files and empty directories without touching fresh ones or symlink targets", () => {
+    const saved = process.env.CORRAL_STATE_DIR
+    const state = scratch("corral-state-")
+    process.env.CORRAL_STATE_DIR = state
+    try {
+      const a = scratch()
+      const b = scratch()
+      const dirA = projectTempDir(a)
+      const dirB = projectTempDir(b)
+      const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
+
+      const oldFile = path.join(dirA, "old.txt")
+      const freshFile = path.join(dirA, "fresh.txt")
+      const oldNested = path.join(dirA, "nested")
+      const oldNestedFile = path.join(oldNested, "inner.txt")
+      const outsideTarget = path.join(a, "keep-me")
+      const oldLink = path.join(dirA, "link")
+      fs.writeFileSync(oldFile, "old")
+      fs.writeFileSync(freshFile, "fresh")
+      fs.mkdirSync(oldNested)
+      fs.writeFileSync(oldNestedFile, "inner")
+      fs.writeFileSync(outsideTarget, "safe")
+      fs.symlinkSync(outsideTarget, oldLink)
+      for (const p of [oldFile, oldNestedFile, oldNested]) fs.utimesSync(p, oldTime, oldTime)
+      fs.lutimesSync(oldLink, oldTime, oldTime)
+
+      const staleB = path.join(dirB, "stale.txt")
+      fs.writeFileSync(staleB, "stale")
+      fs.utimesSync(staleB, oldTime, oldTime)
+      fs.utimesSync(dirB, oldTime, oldTime)
+
+      const scoped = cleanTempDirs({ root: a })
+      expect(scoped.removed).toBe(4) // oldFile, oldNestedFile, oldNested, oldLink
+      expect(fs.existsSync(oldFile)).toBe(false)
+      expect(fs.existsSync(oldNested)).toBe(false)
+      expect(fs.existsSync(oldLink)).toBe(false)
+      expect(fs.existsSync(outsideTarget)).toBe(true)
+      expect(fs.existsSync(freshFile)).toBe(true)
+      expect(fs.existsSync(staleB)).toBe(true)
+
+      const all = cleanTempDirs()
+      expect(all.removed).toBe(2) // staleB, dirB
+      expect(fs.existsSync(dirB)).toBe(false)
+      expect(fs.existsSync(freshFile)).toBe(true)
+
+      const force = cleanTempDirs({ root: a, maxAgeMs: 0 })
+      expect(force.removed).toBe(1) // freshFile
+      expect(fs.existsSync(freshFile)).toBe(false)
+      expect(fs.existsSync(dirA)).toBe(true)
+    } finally {
+      if (saved === undefined) delete process.env.CORRAL_STATE_DIR
+      else process.env.CORRAL_STATE_DIR = saved
+    }
   })
 })
 

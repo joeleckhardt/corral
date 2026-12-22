@@ -18,49 +18,50 @@ import {
   type ToolMode,
 } from "./network.ts"
 import { runMcpWrap } from "./mcp-wrapper.ts"
-import { CorralError } from "./sandbox.ts"
+import { cleanTempDirs, CorralError } from "./sandbox.ts"
 import { runShellWrap } from "./shell-wrapper.ts"
 import { runWebfetchWorker } from "./webfetch.ts"
 
 const USAGE = `corral ${pkg.version}: run OpenCode's shell and file tools inside a nono sandbox
 
 Usage:
-  corral shell-wrap <shell args...>                run a shell inside nono (CORRAL_ROOT selects the project)
-  corral mcp-wrap [--] <cmd> <args...>             run an MCP server per policy (CORRAL_ROOT, CORRAL_MCP_NAME select project and server)
-  corral helper --serve                            JSON-lines file helper (started by the plugin inside nono)
-  corral net [--project [dir]] show                the merged policy and its files
-  corral net [--project [dir]] allow|deny <host>.. add to host overrides (moves the entry out of the other list)
-  corral net [--project [dir]] forget <host>...    remove hosts from overrides
-  corral net [--project [dir]] unknown <allow|ask|deny|reset>
-  corral net [--project [dir]] localhost <on|off|reset>
-  corral net [--project [dir]] preset <name|none|reset>
-  corral net [--project [dir]] dir read|write <dir>...
-  corral net [--project [dir]] dir forget <dir>...
-  corral net [--project [dir]] tool <name> <allow|ask|deny|reset>
-  corral net [--project [dir]] execute <allow|ask|deny|reset>
-  corral net [--project [dir]] websearch <allow|ask|deny|reset>
-  corral net [--project [dir]] mcp <name> <sandbox|host|deny|reset>
-  corral net log [n]                               the last n access decisions (default 50)
+  corral shell-wrap <shell args...>                   run a shell inside nono (CORRAL_ROOT selects the project)
+  corral mcp-wrap [--] <cmd> <args...>                run an MCP server per policy (CORRAL_ROOT, CORRAL_MCP_NAME select project and server)
+  corral helper --serve                               JSON-lines file helper (started by the plugin inside nono)
+  corral policy [--project [dir]] show                the merged policy and its files (alias: corral net)
+  corral policy [--project [dir]] allow|deny <host>.. add to host overrides (moves the entry out of the other list)
+  corral policy [--project [dir]] forget <host>...    remove hosts from overrides
+  corral policy [--project [dir]] unknown <allow|ask|deny|reset>
+  corral policy [--project [dir]] localhost <on|off|reset>
+  corral policy [--project [dir]] preset <name|none|reset>
+  corral policy [--project [dir]] dir read|write <dir>...
+  corral policy [--project [dir]] dir forget <dir>...
+  corral policy [--project [dir]] tool <name> <allow|ask|deny|reset>
+  corral policy [--project [dir]] execute <allow|ask|deny|reset>
+  corral policy [--project [dir]] websearch <allow|ask|deny|reset>
+  corral policy [--project [dir]] mcp <name> <sandbox|host|deny|reset>
+  corral policy log [n]                               the last n access decisions (default 50)
+  corral tmp clean [--project [dir]] [--all]          remove stale files from corral's per-project $TMPDIRs (--all removes all)
   corral version
 `
 
-function parseProjectFlag(argv: string[]): { project?: string; rest: string[] } {
+const POLICY_SUBCOMMANDS = new Set(["show", "allow", "deny", "forget", "unknown", "preset", "localhost", "dir", "tool", "execute", "websearch", "mcp", "log"])
+
+function parseProjectFlag(argv: string[], stopWords: Set<string>): { project?: string; rest: string[] } {
   if (argv[0] !== "--project" && argv[0] !== "-p") return { rest: argv }
   const next = argv[1]
-  const subcommands = new Set(["show", "allow", "deny", "forget", "unknown", "preset", "localhost", "dir", "tool", "execute", "websearch", "mcp", "log"])
-  if (!next || subcommands.has(next)) {
-    const cwd = process.env.CORRAL_CWD || process.cwd()
-    return { project: path.resolve(cwd), rest: argv.slice(1) }
-  }
   const base = process.env.CORRAL_CWD || process.cwd()
+  if (!next || next.startsWith("-") || stopWords.has(next)) {
+    return { project: path.resolve(base), rest: argv.slice(1) }
+  }
   return { project: path.resolve(base, next), rest: argv.slice(2) }
 }
 
-function net(rawArgs: string[]): void {
-  const { project, rest } = parseProjectFlag(rawArgs)
+function policy(rawArgs: string[], cmd: string): void {
+  const { project, rest } = parseProjectFlag(rawArgs, POLICY_SUBCOMMANDS)
   const [sub, ...args] = rest
   const need = () => {
-    if (!args.length) throw new CorralError(`net ${sub} needs an argument`)
+    if (!args.length) throw new CorralError(`${cmd} ${sub} needs an argument`)
   }
   switch (sub) {
     case "show":
@@ -90,33 +91,33 @@ function net(rawArgs: string[]): void {
       return setOverride(sub, args[0] === "reset" ? null : args[0]!, project)
     case "localhost":
       if (args[0] === "reset") return setOverride("localhost", null, project)
-      if (args[0] !== "on" && args[0] !== "off") throw new CorralError("net localhost needs on, off or reset")
+      if (args[0] !== "on" && args[0] !== "off") throw new CorralError(`${cmd} localhost needs on, off or reset`)
       return setOverride("localhost", args[0] === "on", project)
     case "dir": {
       const [action, ...dirs] = args
-      if (!dirs.length) throw new CorralError("net dir needs read|write|forget and at least one directory")
+      if (!dirs.length) throw new CorralError(`${cmd} dir needs read|write|forget and at least one directory`)
       if (action === "read") return addDirEntries("readDirs", dirs, project)
       if (action === "write") return addDirEntries("writeDirs", dirs, project)
       if (action === "forget") return forgetDirEntries(dirs, project)
-      throw new CorralError(`unknown net dir action ${action ?? ""}`)
+      throw new CorralError(`unknown ${cmd} dir action ${action ?? ""}`)
     }
     case "tool": {
       const [name, mode] = args
-      if (!name || !mode) throw new CorralError("net tool needs <name> <allow|ask|deny|reset>")
+      if (!name || !mode) throw new CorralError(`${cmd} tool needs <name> <allow|ask|deny|reset>`)
       return setToolOverride(name, mode === "reset" ? null : (mode as ToolMode), project)
     }
     case "execute":
     case "websearch":
-      if (!args[0]) throw new CorralError(`net ${sub} needs <allow|ask|deny|reset>`)
+      if (!args[0]) throw new CorralError(`${cmd} ${sub} needs <allow|ask|deny|reset>`)
       return setOverride(sub, args[0] === "reset" ? null : args[0], project)
     case "mcp": {
       const [name, mode] = args
-      if (!name || !mode) throw new CorralError("net mcp needs <name> <sandbox|host|deny|reset>")
+      if (!name || !mode) throw new CorralError(`${cmd} mcp needs <name> <sandbox|host|deny|reset>`)
       return setMcpOverride(name, mode === "reset" ? null : (mode as McpMode), project)
     }
     case "log": {
       const count = Number(args[0] ?? 50)
-      if (!Number.isInteger(count) || count < 1) throw new CorralError("net log needs a positive count")
+      if (!Number.isInteger(count) || count < 1) throw new CorralError(`${cmd} log needs a positive count`)
       for (const line of readLog(count)) {
         const e = JSON.parse(line)
         const target =
@@ -130,11 +131,44 @@ function net(rawArgs: string[]): void {
       return
     }
     default:
-      throw new CorralError(`unknown net command ${sub ?? ""}`)
+      throw new CorralError(`unknown ${cmd} command ${sub ?? ""}`)
   }
 }
 
+function tmp(rawArgs: string[]): void {
+  const [sub, ...args] = rawArgs
+  if (sub !== "clean") throw new CorralError(`unknown tmp command ${sub ?? ""}`)
+  let project: string | undefined
+  let all = false
+  let i = 0
+  while (i < args.length) {
+    const arg = args[i]!
+    if (arg === "--all") {
+      all = true
+      i++
+    } else if (arg === "--project" || arg === "-p") {
+      const parsed = parseProjectFlag(args.slice(i), new Set())
+      project = parsed.project
+      i = args.length - parsed.rest.length
+    } else {
+      throw new CorralError(`unknown tmp clean option ${arg}`)
+    }
+  }
+  const { removed } = cleanTempDirs({ root: project, ...(all ? { maxAgeMs: 0 } : {}) })
+  console.log(`removed ${removed} ${removed === 1 ? "entry" : "entries"}`)
+}
+
 const [command, ...rest] = process.argv.slice(2)
+
+const runCli = (fn: () => void) => {
+  try {
+    fn()
+  } catch (error) {
+    if (!(error instanceof CorralError)) throw error
+    process.stderr.write(`corral: ${error.message}\n`)
+    process.exit(1)
+  }
+}
 
 switch (command) {
   case "shell-wrap":
@@ -153,14 +187,12 @@ switch (command) {
   case "webfetch":
     await runWebfetchWorker()
     break
+  case "policy":
   case "net":
-    try {
-      net(rest)
-    } catch (error) {
-      if (!(error instanceof CorralError)) throw error
-      process.stderr.write(`corral: ${error.message}\n`)
-      process.exit(1)
-    }
+    runCli(() => policy(rest, command))
+    break
+  case "tmp":
+    runCli(() => tmp(rest))
     break
   case "version":
   case "--version":

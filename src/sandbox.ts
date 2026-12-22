@@ -161,6 +161,8 @@ function projectTempDirPath(root: string): string {
   return path.join(stateDir(), "tmp", createHash("sha256").update(root).digest("hex").slice(0, 16))
 }
 
+const TEMP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
 /**
  * The only temp directory a sandboxed process for `root` can use, passed to it as `$TMPDIR`. It lives in corral's
  * state directory, outside the macOS temp directories the sandbox denies, so projects cannot read each other's or the host's temp files.
@@ -169,6 +171,91 @@ function projectTempDirPath(root: string): string {
 export function projectTempDir(root: string): string {
   privateDir(path.join(stateDir(), "tmp"), "temp directory")
   return privateDir(projectTempDirPath(root), "temp directory")
+}
+
+/**
+ * Removes temp entries older than `maxAgeMs` inside `~/.local/state/corral/tmp/`.
+ * With `root`, only cleans that project's temp directory; otherwise cleans every project's temp directory
+ * and removes empty stale project directories too. Never follows symlinks.
+ */
+export function cleanTempDirs(options: { root?: string; maxAgeMs?: number; now?: number } = {}): { removed: number } {
+  const base = path.join(stateDir(), "tmp")
+  if (!fs.existsSync(base)) return { removed: 0 }
+  const maxAgeMs = options.maxAgeMs ?? TEMP_MAX_AGE_MS
+  const cutoff = (options.now ?? Date.now()) - maxAgeMs
+  let removed = 0
+
+  const pruneDir = (dir: string): boolean => {
+    let entries: string[]
+    try {
+      entries = fs.readdirSync(dir)
+    } catch {
+      return false
+    }
+    let remaining = 0
+    for (const name of entries) {
+      const target = path.join(dir, name)
+      let stat: fs.Stats
+      try {
+        stat = fs.lstatSync(target)
+      } catch {
+        continue
+      }
+      if (stat.isDirectory()) {
+        const empty = pruneDir(target)
+        if (empty && stat.mtimeMs <= cutoff) {
+          try {
+            fs.rmdirSync(target)
+            removed++
+            continue
+          } catch {}
+        }
+        remaining++
+      } else if (stat.mtimeMs <= cutoff) {
+        try {
+          fs.unlinkSync(target)
+          removed++
+        } catch {
+          remaining++
+        }
+      } else {
+        remaining++
+      }
+    }
+    return remaining === 0
+  }
+
+  if (options.root) {
+    const resolved = realpathIfExists(options.root) ?? path.resolve(options.root)
+    const dir = projectTempDirPath(resolved)
+    if (fs.existsSync(dir)) pruneDir(dir)
+    return { removed }
+  }
+
+  let dirs: string[]
+  try {
+    dirs = fs.readdirSync(base)
+  } catch {
+    return { removed: 0 }
+  }
+  for (const name of dirs) {
+    const target = path.join(base, name)
+    let stat: fs.Stats
+    try {
+      stat = fs.lstatSync(target)
+    } catch {
+      continue
+    }
+    if (!stat.isDirectory()) continue
+    const empty = pruneDir(target)
+    if (empty && stat.mtimeMs <= cutoff) {
+      try {
+        fs.rmdirSync(target)
+        removed++
+      } catch {}
+    }
+  }
+  return { removed }
 }
 
 // Reads are denied too: `system_read_macos` grants /private (and so every temp directory) read-only.
